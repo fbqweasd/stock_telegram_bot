@@ -160,6 +160,16 @@ def init_db():
             )
         """)
 
+        # Market safeguard sends: one per chat per event (sidecar/circuit breaker)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS market_event_sends (
+                chat_id INTEGER NOT NULL,
+                event_key TEXT NOT NULL,
+                sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, event_key)
+            )
+        """)
+
         # Recommendation alerts: STRONG BUY/STRONG SELL tracking
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS recommendation_alerts (
@@ -368,6 +378,31 @@ def record_weekly_events_send(chat_id, week_start):
             "INSERT OR IGNORE INTO weekly_event_sends (chat_id, week_start) VALUES (?, ?)",
             (chat_id, week_start),
         )
+
+
+# ================================================================
+# Market safeguard tracking (사이드카·서킷브레이커 알림 기록)
+# 같은 날 같은 단계의 이벤트는 채팅방당 1번만 전송
+# ================================================================
+
+def has_sent_market_event(chat_id, event_key):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT 1 FROM market_event_sends WHERE chat_id = ? AND event_key = ?",
+            (chat_id, event_key),
+        )
+        return cursor.fetchone() is not None
+
+
+def record_market_event_send(chat_id, event_key):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT OR IGNORE INTO market_event_sends (chat_id, event_key) VALUES (?, ?)",
+            (chat_id, event_key),
+        )
+        conn.commit()
 
 
 def has_sent_weekly_report(chat_id, week_start):

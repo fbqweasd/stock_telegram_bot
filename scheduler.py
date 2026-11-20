@@ -3,7 +3,7 @@ import threading
 from datetime import timedelta
 import price_alerts
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from config import CHECK_INTERVAL, PRICE_CHECK_INTERVAL
+from config import CHECK_INTERVAL, PRICE_CHECK_INTERVAL, MARKET_GUARD_INTERVAL
 import database
 import stock_api
 import toss_api
@@ -13,6 +13,7 @@ import market_indices
 import market_calendar
 import weekly_report
 import market_events
+import market_safeguards
 
 class AlertScheduler:
     def __init__(self, bot_instance):
@@ -22,6 +23,8 @@ class AlertScheduler:
         self.price_thread = None
         self.korea_close_thread = None
         self.weekly_events_thread = None
+        self.market_guard_thread = None
+        self.safeguard_monitor = market_safeguards.MarketGuardMonitor()
         self._stop_event = threading.Event()
         self.last_extreme_check_date = None
         self.last_us_market_close_alert_date = None
@@ -45,6 +48,9 @@ class AlertScheduler:
             target=self._run_weekly_events_loop, daemon=True, name="weekly-market-events"
         )
         self.weekly_events_thread.start()
+        self.market_guard_thread = threading.Thread(
+            target=self._run_market_guard_loop, daemon=True, name="market-safeguards")
+        self.market_guard_thread.start()
         self.scheduler_thread.start()
         print("Alert Scheduler Thread Started.")
 
@@ -127,6 +133,59 @@ class AlertScheduler:
                 print(f"Error in Korea market close scheduler: {e}")
             # 네트워크 조회가 진행 중이면 겹쳐서 실행하지 않습니다.
             self._stop_event.wait(10)
+
+    def _run_market_guard_loop(self):
+        """시장 안전장치(사이드카·서킷브레이커)를 MARKET_GUARD_INTERVAL 주기로 감시합니다."""
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            try:
+                self._check_market_safeguards()
+            except Exception as exc:
+                print(f"Error in market safeguard scheduler: {exc}")
+            self._stop_event.wait(
+                max(1, MARKET_GUARD_INTERVAL - (time.monotonic() - started))
+            )
+
+    def _check_market_safeguards(self):
+        now_kst = market_calendar.get_korea_now()
+        now_et = market_calendar.get_us_eastern_now()
+        kr_open = market_safeguards.is_korea_session(now_kst)
+        us_open = market_safeguards.is_us_session(now_et)
+        if not (kr_open or us_open):
+            return
+
+        subscriptions = database.get_all_subscriptions()
+        if not subscriptions:
+            return
+        recipients = sorted({
+            chat_id for chat_id, _ in subscriptions
+            if database.should_send_alert(chat_id, is_market_wide=True)
+        })
+        if not recipients:
+            return
+
+        quotes = {}
+        if kr_open:
+            quotes.update(market_safeguards.fetch_korea_guard_quotes())
+        if us_open:
+            quotes.update(market_safeguards.fetch_us_guard_quote())
+        if not quotes:
+            return
+
+        events = self.safeguard_monitor.poll(quotes, now_kst, now_et)
+        if not events:
+            return
+
+        for event in events:
+            text = market_safeguards.format_event_alert(event)
+            for chat_id in recipients:
+                if database.has_sent_market_event(chat_id, event["key"]):
+                    continue
+                try:
+                    if self._send_alert_with_topic(chat_id, text) is not None:
+                        database.record_market_event_send(chat_id, event["key"])
+                except Exception as exc:
+                    print(f"Error sending market safeguard alert to {chat_id}: {exc}")
 
     def _weekly_events_wait_seconds(self):
         now = market_calendar.get_korea_now()

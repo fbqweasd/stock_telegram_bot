@@ -13,6 +13,8 @@ import predictor
 import market_indices
 import weekly_report
 import market_events
+import market_calendar
+import market_safeguards
 
 # Telegram BotCommand list for auto-complete menu
 COMMANDS = [
@@ -30,6 +32,7 @@ COMMANDS = [
     {"command": "alarms", "description": "🔔 알람 수신 수준 선택 (버튼으로 설정)"},
     {"command": "weekly", "description": "지난주 주요지수 및 관심종목 주간 요약 리포트"},
     {"command": "calendar", "description": "이번 주 한미 증시 휴장·만기·조기폐장 일정"},
+    {"command": "events", "description": "사이드카·서킷브레이커 등 시장 안전장치 현황"},
 ]
 
 class TelegramBot:
@@ -300,7 +303,10 @@ class TelegramBot:
             "/주간리포트": "/weekly",
             "/w": "/weekly",
             "/calendar": "/calendar",
-            "/일정": "/calendar"
+            "/일정": "/calendar",
+            "/events": "/events",
+            "/이벤트": "/events",
+            "/안전장치": "/events"
         }
         
         # 명령어 정규화
@@ -334,6 +340,8 @@ class TelegramBot:
             self._handle_alarm_settings(chat_id, reply_to_message_id, message_thread_id)
         elif normalized_cmd == "/calendar":
             self._handle_calendar(chat_id, reply_to_message_id, message_thread_id)
+        elif normalized_cmd == "/events":
+            self._handle_events(chat_id, reply_to_message_id, message_thread_id)
         elif normalized_cmd == "/weekly":
             self._handle_weekly(chat_id, reply_to_message_id, message_thread_id)
         else:
@@ -375,6 +383,7 @@ class TelegramBot:
             "📌 <b>/weekly</b> 또는 <b>/주간</b> 또는 <b>/w</b> - 지난주 주요 지수 및 관심 종목의 주간 변화 요약 리포트를 제공합니다.\n"
             "📌 <b>/calendar</b> 또는 <b>/일정</b> - 이번 주 한국·미국 증시 주요 일정 (월요일 08:00 자동 알림).\n"
             "<i>주요 지수(S&P500, NASDAQ, DOW, KOSPI, KOSDAQ)와 구독 중인 종목의 주간 변동을 한눈에 확인</i>\n\n"
+            "📌 <b>/events</b> 또는 <b>/이벤트</b> - 사이드카·서킷브레이커 기준 도달 여부와 현재 지수·선물 수준을 조회합니다.\n\n"
             "📌 <b>/alarms</b> 또는 <b>/알람</b> - 알람 수신 수준을 버튼으로 선택합니다.\n"
             "<i>모두 끄기 / 시장 알림만 / 중요 알림만 / 모든 알람 중에서 선택 가능</i>\n\n"
             "📌 <b>/alerts on|off</b> 또는 <b>/알림 on|off</b> - 자동 알림을 켜거나 끕니다.\n\n"
@@ -404,6 +413,11 @@ class TelegramBot:
             "• 공포탐욕지수 25 이하 또는 75 이상\n"
             "• 주요 지수 2% 이상 급등락\n"
             "• 원/달러 환율 2% 이상 급변동\n\n"
+            "🛡️ <b>시장 안전장치 알림</b>\n"
+            "• 한국 사이드카: KOSPI200 선물 ±5%가 1분 지속\n"
+            "• 한국 서킷브레이커: KOSPI/KOSDAQ -8%/-15%/-20%가 1분 지속\n"
+            "• 미국 서킷브레이커: S&P 500 -7%/-13%/-20%\n"
+            "한국은 1분 지속 확인 후, 미국은 기준 도달 즉시 알립니다. 실제 발동은 거래소 공지로 확인하세요.\n\n"
             "🟢🔴 <b>매수/매도 권장 알림</b>\n"
             "기술적 지표가 <b>STRONG BUY</b> 또는 <b>STRONG SELL</b> 신호를 보일 때\n"
             "권장 매수/매도 가격과 함께 자동으로 알림을 보내드립니다.\n"
@@ -959,7 +973,7 @@ class TelegramBot:
             "<i>자동 알람을 완전히 끕니다.</i>\n\n"
             "🌍 <b>시장 알림만</b>\n"
             "<i>장 마감 요약(미국/한국), 주간 리포트·주식 일정, 극단적 시장 조건,\n"
-            "지수 최고치 돌파 등 종목과 무관한 시장 메시지만 받습니다.</i>\n\n"
+            "사이드카·서킷브레이커, 지수 최고치 돌파 등 종목과 무관한 시장 메시지만 받습니다.</i>\n\n"
             "⭐ <b>중요 알림 + 시장 알림</b>\n"
             "<i>시장 알림에 더해 개별 종목의 정말 중요한 알림만 받습니다.\n"
             "(STRONG BUY/SELL 권장, 전일 종가 대비 급등락, 역대/52주 최고가 돌파)\n"
@@ -1207,6 +1221,37 @@ class TelegramBot:
             report = "⚠️ 주식 일정을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요."
         self.send_message(chat_id, report, reply_to_message_id=reply_to_message_id,
                           message_thread_id=message_thread_id)
+
+    def _handle_events(self, chat_id, reply_to_message_id=None, message_thread_id=None):
+        """
+        사이드카·서킷브레이커 기준 도달 여부와 현재 지수·선물 수준을 조회합니다.
+        /events 또는 /이벤트 또는 /안전장치
+        """
+        try:
+            with self._loading_message(
+                chat_id,
+                "🛡️ 시장 안전장치 현황을 조회하는 중...",
+                reply_to_message_id=reply_to_message_id,
+                message_thread_id=message_thread_id,
+            ):
+                now_kst = market_calendar.get_korea_now()
+                now_et = market_calendar.get_us_eastern_now()
+                quotes = market_safeguards.fetch_korea_guard_quotes()
+                quotes.update(market_safeguards.fetch_us_guard_quote())
+                self.send_message(
+                    chat_id,
+                    market_safeguards.format_status_report(quotes, now_kst, now_et),
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                )
+        except Exception as exc:
+            print(f"Error handling market safeguards command: {exc}")
+            self.send_message(
+                chat_id,
+                "⚠️ 시장 안전장치 현황을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+                reply_to_message_id=reply_to_message_id,
+                message_thread_id=message_thread_id,
+            )
 
     def _handle_weekly(self, chat_id, reply_to_message_id=None, message_thread_id=None):
         """
