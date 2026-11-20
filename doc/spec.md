@@ -156,23 +156,22 @@ _process_ticker_alerts()
 
 ## 7. 백테스트 명세
 
-### 7.1 `backtest.py` (예측·방향 정확도 검증)
-- **방법**: 각 시점 i에서 `data[0:i+1]`(과거만)로 `predict_buy_sell_prices()` 호출
-  → horizon일 뒤 실가격과 비교 (Look-ahead bias 방지)
-- **정확도 기준**: 매수→상승, 매도→하락, 홀드→±2.5% 이내
-- **CLI 옵션**: `--ticker/-t`, `--years/-y`(5), `--horizon/-H`(5), `--step/-s`(1),
-  `--capital/-c`(10000), `--json`, `--output/-o`
-- **출력 지표**: 전체/추천별/방향별/신뢰도별 정확도, 총 수익률, 승률, PF, MDD, 샤프, Buy&Hold 비교
+### 7.1 `backtest.py` (예측 방향 정확도 검증)
+- **방법**: 각 시점 t에서 `closes[:t+1]` 등 과거 봉만 `predict_buy_sell_prices()`에 전달
+  → `horizon` 거래일 뒤 종가와 비교 (Look-ahead bias 방지). 당일 미완성 봉은 제외.
+- **정확도 기준**: BUY/STRONG BUY→선행수익률 > 0, SELL/STRONG SELL→< 0, HOLD→절댓값 ≤ 2.5%
+- **CLI 옵션**: `--ticker`(반복) / `--tickers`(쉼표), `--years`(5), `--horizon`(5),
+  `--step`(1), `--min-bars`(120), `--json`
+- **출력 지표**: 추천별 건수/방향 적중률/평균 선행수익률, 전체 기준선(상승 비율/평균),
+  신뢰도 구간(25-49/50-69/70-95)별 방향 적중률
+- **해석 주의**: `confidence`는 통계적 확률이 아니라 규칙 점수 변환이므로, 신뢰도 구간별
+  적중률과 함께 해석한다. 소표본 STRONG 신호의 적중률은 판단 근거로 쓰지 않는다.
 
-### 7.2 `backtest_strong_alerts.py` (STRONG 신호 액션 전략)
-- STRONG BUY→무조건 매수, STRONG SELL→무조건 매도, 그 외 무시
-- 12개 종목(성향 다양화): AAPL/MSFT/GOOGL(대형기술), NVDA/TSLA/AMZN(고성장),
-  JNJ/KO/PG(방어), XOM(에너지), 005930.KS/000660.KS(한국)
-- 결과는 `results/strong_alert_backtest_results.json` + 종목별 JSON 저장
-
-### 7.3 결과 분석 스크립트 (`results/`)
-- `summary_analysis.py`: 12개 종목 종합 테이블 출력
-- `compare_analysis.py`: **개선 전(results) vs 개선 후(results_v2)** 비교 (정확도/수익률/승률/PF/MDD/샤프)
+### 7.2 실행 예시
+```bash
+python3 backtest.py --tickers AAPL,MSFT,005930.KS --years 1 --horizon 5
+python3 backtest.py --ticker AAPL --years 5 --json backtest.json
+```
 
 ---
 

@@ -53,7 +53,7 @@ def _base_holidays(market, year):
         raise ValueError(f"{year}년 한국 음력 휴장일 데이터 업데이트 필요")
     substitutes = []
     fixed = [(1, 1, "신정", False), (3, 1, "삼일절", True),
-             (5, 1, "근로자의 날", False), (5, 5, "어린이날", True),
+             (5, 1, "근로자의 날", True), (5, 5, "어린이날", True),
              (6, 6, "현충일", False), (8, 15, "광복절", True),
              (10, 3, "개천절", True), (10, 9, "한글날", True),
              (12, 25, "크리스마스", True)]
@@ -80,9 +80,8 @@ def _base_holidays(market, year):
             observed += timedelta(days=1)
         holidays[observed] = name + " 대체공휴일"
     last = date(year, 12, 31)
-    while last.weekday() >= 5 or last in holidays:
-        last -= timedelta(days=1)
-    holidays[last] = "연말 휴장"
+    if last.weekday() < 5:
+        holidays[last] = "연말 휴장"
     return holidays
 
 

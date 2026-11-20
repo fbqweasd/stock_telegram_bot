@@ -1,9 +1,12 @@
 import copy
 import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import Mock, patch
 
+import database
 import market_indices
 from scheduler import AlertScheduler
 
@@ -246,6 +249,12 @@ class CloseSourceTests(unittest.TestCase):
 
 class CloseScheduleTests(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        db_patch = patch.object(database, "DB_PATH", str(Path(temp.name) / "test.db"))
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
+        database.init_db()
         self.bot = Mock()
         self.bot.send_message.return_value = 123
         self.scheduler = AlertScheduler(self.bot)

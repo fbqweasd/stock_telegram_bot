@@ -137,11 +137,18 @@ def _fetch_yahoo_quote(symbol, label, digits=2, change_digits=2):
                 change = current_price - previous_close
                 change_pct = (change / previous_close) * 100 if previous_close != 0 else 0
 
+                day_high = meta.get("regularMarketDayHigh")
+                if not isinstance(day_high, (int, float)) or not math.isfinite(day_high) or day_high <= 0:
+                    day_high = None
+                else:
+                    day_high = round(day_high, digits)
+
                 return {
                     "value": round(current_price, digits),
                     "change": round(change, change_digits),
                     "change_pct": round(change_pct, 2),
-                    "previous_close": round(previous_close, digits)
+                    "previous_close": round(previous_close, digits),
+                    "day_high": day_high,
                 }
     except Exception as e:
         print(f"Error fetching {label}: {e}")
@@ -811,19 +818,41 @@ def fetch_korea_market_close_data(trading_date=None):
     return _cached(f"korea_market_close:{trading_date}", _fetch)
 
 
-def _fetch_index_high_range(symbol, rng):
+_index_highs_cache = {}
+_KOREA_INDEX_SYMBOLS = ("^KS11", "^KQ11")
+
+
+def _index_market_date(epoch, symbol):
+    """지수 봉의 시장 현지 날짜(한국 KST / 미국 동부)를 반환합니다."""
+    if symbol in _KOREA_INDEX_SYMBOLS:
+        offset = 9
+    else:
+        offset = -4 if market_calendar._is_us_dst(datetime.utcfromtimestamp(epoch)) else -5
+    return time.strftime("%Y-%m-%d", time.gmtime(epoch + offset * 3600))
+
+
+def _fetch_index_highs(symbol):
     """
-    지정한 range의 일봉에서 유효 고가 중 최대값과 해당 날짜(UTC)를 반환합니다.
-    반환: (high, "YYYY-MM-DD") — 조회 실패 시 (None, None)
+    지수의 역대 최고가와 52주 최고가를 전체 일봉 1회 조회로 가져옵니다.
+    당일 봉은 최고가 계산에서 제외하고 session_high로 분리합니다.
+    반환: { all_time_high, all_time_high_date, week52_high, week52_high_date,
+            session_high, market_date } 또는 None
     """
+    market_date = _index_market_date(time.time(), symbol)
+    cache_key = (symbol, market_date)
+    cached = _index_highs_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    cutoff = (datetime.strptime(market_date, "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
     encoded_symbol = urllib.parse.quote(symbol)
     url = (
         f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_symbol}"
-        f"?range={rng}&interval=1d&includePrePost=false"
+        f"?period1=0&period2={int(time.time()) + 86400}&interval=1d&includePrePost=false"
     )
     response = _make_request(url)
     if not response:
-        return None, None
+        return None
 
     try:
         data = json.loads(response)
@@ -832,52 +861,51 @@ def _fetch_index_high_range(symbol, rng):
         quote = result.get("indicators", {}).get("quote", [{}])[0]
         highs = quote.get("high", [])
 
-        # 유효한 고가 중 최대값과 해당 날짜 계산
-        best_high = None
-        best_ts = None
-        for i in range(len(timestamps)):
-            if i < len(highs) and highs[i] is not None:
-                if best_high is None or highs[i] > best_high:
-                    best_high = highs[i]
-                    best_ts = timestamps[i]
+        all_time_high = None
+        all_time_high_date = None
+        week52_high = None
+        week52_high_date = None
+        session_high = None
 
-        if best_high is not None and best_ts is not None:
-            return best_high, time.strftime("%Y-%m-%d", time.gmtime(best_ts))
-    except (IndexError, AttributeError, TypeError, json.JSONDecodeError):
-        pass
-
-    return None, None
-
-
-def fetch_index_highs(symbol):
-    """
-    지수의 역대 최고가와 52주 최고가를 가져옵니다. (두 요청 병렬 조회)
-
-    - 역대 최고가: range=max&interval=1d (전체 기간 일봉에서 최고가)
-    - 52주 최고가: range=1y&interval=1d (1년치 일봉에서 최고가)
-
-    반환: {
-        all_time_high: float, all_time_high_date: "YYYY-MM-DD",
-        week52_high: float, week52_high_date: "YYYY-MM-DD"
-    } 또는 None
-    """
-    results = _run_concurrently({
-        "max": lambda: _fetch_index_high_range(symbol, "max"),
-        "week52": lambda: _fetch_index_high_range(symbol, "1y"),
-    })
-
-    all_time_high, all_time_high_date = results.get("max") or (None, None)
-    week52_high, week52_high_date = results.get("week52") or (None, None)
+        for i, ts in enumerate(timestamps):
+            if i >= len(highs) or highs[i] is None:
+                continue
+            high = highs[i]
+            if not isinstance(high, (int, float)) or not math.isfinite(high) or high <= 0:
+                continue
+            bar_date = _index_market_date(ts, symbol)
+            if bar_date == market_date:
+                session_high = high if session_high is None else max(session_high, high)
+                continue
+            if all_time_high is None or high > all_time_high:
+                all_time_high = high
+                all_time_high_date = bar_date
+            if bar_date >= cutoff and (week52_high is None or high > week52_high):
+                week52_high = high
+                week52_high_date = bar_date
+    except (IndexError, AttributeError, TypeError, ValueError, json.JSONDecodeError):
+        return None
 
     if all_time_high is None and week52_high is None:
         return None
 
-    return {
+    item = {
         "all_time_high": all_time_high,
         "all_time_high_date": all_time_high_date,
         "week52_high": week52_high,
-        "week52_high_date": week52_high_date
+        "week52_high_date": week52_high_date,
+        "session_high": session_high,
+        "market_date": market_date,
     }
+    if len(_index_highs_cache) > 256:
+        _index_highs_cache.clear()
+    _index_highs_cache[cache_key] = item
+    return item
+
+
+def fetch_index_highs(symbol):
+    """지수 최고가를 반환합니다 (당일·시장 날짜 단위 캐시)."""
+    return _fetch_index_highs(symbol)
 
 
 def fetch_all_index_highs():
@@ -921,45 +949,56 @@ def fetch_all_index_highs():
 def check_index_high_breakouts(data, current_prices):
     """
     지수들이 역대 최고가 또는 52주 최고가를 돌파했는지 감지합니다.
-    
+
     data: fetch_all_index_highs() 결과
     current_prices: { key: current_price } 형태의 현재 지수 값
-    
-    반환: [(breakout_type, message), ...]
-    - breakout_type: "ALL_TIME_HIGH" 또는 "WEEK52_HIGH"
+
+    당일 고가(session_high)가 있으면 현재가와 함께 돌파 판정에 사용합니다.
+    반환: [{key, name, type, breakout_price, message}, ...]
     """
     alerts = []
 
     for key, info in data.items():
         name = info.get("name", key)
         current_price = current_prices.get(key)
-
-        if current_price is None:
+        session_high = info.get("session_high")
+        candidates = [value for value in (current_price, session_high)
+                      if isinstance(value, (int, float)) and math.isfinite(value) and value > 0]
+        if not candidates:
             continue
+        trigger = max(candidates)
 
         all_time_high = info.get("all_time_high")
         all_time_high_date = info.get("all_time_high_date")
         week52_high = info.get("week52_high")
         week52_high_date = info.get("week52_high_date")
 
-        # 역대 최고가 돌파 체크
-        if all_time_high is not None and current_price > all_time_high:
-            pct_above = ((current_price - all_time_high) / all_time_high) * 100
-            alerts.append((
-                "ALL_TIME_HIGH",
-                f"🏆 <b>{name}</b> 역대 최고가 돌파! "
-                f"현재 <b>{current_price:,.2f}</b> (기존 최고: {all_time_high:,.2f}, "
-                f"{all_time_high_date or 'N/A'}) +{pct_above:.2f}%"
-            ))
-        # 52주 최고가 돌파 체크 (역대 최고가와 다를 때만)
-        elif week52_high is not None and current_price > week52_high:
-            pct_above = ((current_price - week52_high) / week52_high) * 100
-            alerts.append((
-                "WEEK52_HIGH",
-                f"📈 <b>{name}</b> 52주 최고가 돌파! "
-                f"현재 <b>{current_price:,.2f}</b> (기존 52주 최고: {week52_high:,.2f}, "
-                f"{week52_high_date or 'N/A'}) +{pct_above:.2f}%"
-            ))
+        if all_time_high is not None and trigger > all_time_high:
+            pct_above = ((trigger - all_time_high) / all_time_high) * 100
+            alerts.append({
+                "key": key,
+                "name": name,
+                "type": "ALL_TIME_HIGH",
+                "breakout_price": trigger,
+                "message": (
+                    f"🏆 <b>{name}</b> 역대 최고가 돌파! "
+                    f"현재 <b>{trigger:,.2f}</b> (기존 최고: {all_time_high:,.2f}, "
+                    f"{all_time_high_date or 'N/A'}) +{pct_above:.2f}%"
+                ),
+            })
+        elif week52_high is not None and trigger > week52_high:
+            pct_above = ((trigger - week52_high) / week52_high) * 100
+            alerts.append({
+                "key": key,
+                "name": name,
+                "type": "WEEK52_HIGH",
+                "breakout_price": trigger,
+                "message": (
+                    f"📈 <b>{name}</b> 52주 최고가 돌파! "
+                    f"현재 <b>{trigger:,.2f}</b> (기존 52주 최고: {week52_high:,.2f}, "
+                    f"{week52_high_date or 'N/A'}) +{pct_above:.2f}%"
+                ),
+            })
 
     return alerts
 
@@ -1256,6 +1295,33 @@ def format_us_market_close_report(data):
 
 
 
+def fetch_korea_market_snapshot():
+    """
+    한국장 현황(/korea)용 스냅샷. 장중·휴장일에도 현재 값을 보여줍니다.
+    확정 종가 경로(fetch_korea_market_close_data)와 달리 종가 확정을 기다리지 않습니다.
+    """
+    def _fetch():
+        fetched = _run_concurrently({
+            "korea_indices": fetch_korea_market_indices,
+            "usd_krw": fetch_usd_krw,
+            "fear_greed": fetch_fear_greed_index,
+            "vix": fetch_vix,
+            "us_indices": fetch_market_indices,
+        })
+        return {
+            "korea_indices": fetched.get("korea_indices") or {},
+            "usd_krw": fetched.get("usd_krw"),
+            "fear_greed": fetched.get("fear_greed"),
+            "vix": fetched.get("vix"),
+            "us_indices": fetched.get("us_indices") or {},
+            "live": True,
+            "date": market_calendar.get_korea_now().strftime("%Y-%m-%d"),
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 9 * 60 * 60)),
+        }
+
+    return _cached("korea_market_snapshot", _fetch)
+
+
 def format_korea_market_close_report(data):
     """
     한국장 마감 후 (한국 시간 15:30 이후) 시장 요약 리포트 형식
@@ -1265,15 +1331,17 @@ def format_korea_market_close_report(data):
     """
     if not data:
         return "🇰🇷 당일 한국장 종가가 아직 확인되지 않았습니다. 잠시 후 다시 조회해 주세요."
+    live = bool(data.get("live"))
     lines = []
-    lines.append("<b>🇰🇷 한국장 마감 요약</b>")
+    lines.append("<b>🇰🇷 한국장 현황</b>" if live else "<b>🇰🇷 한국장 마감 요약</b>")
     lines.append(f"📅 <code>{data.get('date', '')}</code> · ⏱ <code>{data.get('timestamp', '')}</code>")
     lines.append("━━━━━━━━━━━━━━━━━━━")
 
     # 국내 주요 지수 (KOSPI, KOSDAQ)
     korea_indices = data.get("korea_indices", {})
     if korea_indices:
-        lines.append("\n<b>📈 국내 주요 지수 (정규장 종가)</b>")
+        label = "📈 국내 주요 지수 (정규장 현재가, 지연 가능)" if live else "📈 국내 주요 지수 (정규장 종가)"
+        lines.append(f"\n<b>{label}</b>")
         for key in ["kospi", "kosdaq"]:
             idx = korea_indices.get(key)
             if idx:

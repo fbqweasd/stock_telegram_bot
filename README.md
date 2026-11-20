@@ -160,6 +160,7 @@ volumes:
 
 ```
 stock_bot/
+├── backtest.py        # 예측기 과거 데이터 백테스트 CLI
 ├── config.py          # 환경 변수 로드 및 설정
 ├── database.py        # SQLite 데이터베이스 (구독/시그널 관리)
 ├── indicators.py      # 기술적 지표 계산 (SMA, BB, RSI, 지지/저항)
@@ -223,9 +224,33 @@ stock_bot/
 
 ### 🟢🔴 매수/매도 권장 알림
 기술적 지표가 **STRONG BUY** 또는 **STRONG SELL** 신호를 보일 때 권장 가격과 함께 자동으로 알림을 보내드립니다:
-- **🟢🔥 STRONG BUY**: 무조건 매수해야 하는 상황 → **권장 매수 가격** 제시
-- **🔴🔥 STRONG SELL**: 무조건 매도해야 하는 상황 → **권장 매도 가격** 제시
+- **🟢🔥 STRONG BUY**: 강한 매수 신호 → **참고 매수 가격** 제시
+- **🔴🔥 STRONG SELL**: 강한 매도 신호 → **참고 매도 가격** 제시
 - **유형당 하루 1회**만 전송됩니다 (STRONG BUY/SELL 각각 하루 최대 1회, 과도한 알림 방지)
+
+---
+
+## 🧪 백테스트
+
+예측 신호를 과거 일봉으로 반복 검증합니다. 각 시점에는 그 시점까지의 봉만 사용하며(룩어헤드 없음),
+`horizon` 거래일 뒤 종가와 비교해 방향 적중률·평균 선행수익률을 계산합니다.
+
+```bash
+python3 backtest.py --tickers AAPL,MSFT,005930.KS --years 5 --horizon 5
+python3 backtest.py --ticker AAPL --years 1 --json result.json
+```
+
+|옵션|기본값|설명|
+|---|---|---|
+|`--ticker` / `--tickers`|(필수)|반복 지정 또는 쉼표 구분|
+|`--years`|5|Yahoo 일봉 조회 기간|
+|`--horizon`|5|선행수익률 계산 거래일 수|
+|`--step`|1|평가 시점 간격|
+|`--min-bars`|120|평가 시작에 필요한 최소 봉 수|
+|`--json`|없음|전체 평가 결과를 UTF-8 JSON으로 저장|
+
+방향 적중 기준: BUY/STRONG BUY는 선행수익률 > 0, SELL/STRONG SELL은 < 0, HOLD는 절댓값 ≤ 2.5%.
+신뢰도는 확률이 아니라 규칙 점수를 변환한 값이므로, 백테스트의 신뢰도 구간별 적중률과 함께 해석해야 합니다.
 
 ---
 

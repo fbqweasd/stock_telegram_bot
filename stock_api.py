@@ -24,6 +24,16 @@ def _previous_us_trading_date(session_date):
     return None
 
 
+def _previous_korea_trading_date(session_date):
+    """Return the trading day preceding the current Korean market date."""
+    day = datetime.fromisoformat(session_date) - timedelta(days=1)
+    for _ in range(14):
+        if market_calendar.is_korea_trading_day(day):
+            return day.strftime("%Y-%m-%d")
+        day -= timedelta(days=1)
+    return None
+
+
 def _get_nasdaq_previous_close(ticker, instrument_type, trade_date):
     """Read an exact dated US stock/ETF close from Nasdaq."""
     if not trade_date:
@@ -87,7 +97,7 @@ def fetch_price_alert_snapshot(ticker):
 
     session_date = toss_api._market_local_date_str(time.time(), ticker)
     base = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}"
-    daily = _make_request(base + "?range=5d&interval=1d&includePrePost=false")
+    daily = _make_request(base + "?range=1mo&interval=1d&includePrePost=false")
     intraday = _make_request(base + "?range=1d&interval=1m&includePrePost=true")
     try:
         day = daily["chart"]["result"][0]
@@ -98,9 +108,14 @@ def fetch_price_alert_snapshot(ticker):
         if not toss_api._is_korean_ticker(ticker) and instrument_type in ("EQUITY", "ETF"):
             previous_close = _get_us_previous_close(ticker, instrument_type, session_date, daily_bars)
         else:
-            prior = [(ts, close) for ts, close in daily_bars
-                     if toss_api._market_local_date_str(ts, ticker) < session_date and positive(close)]
-            previous_close = max(prior)[1] if prior else None
+            prev_date = _previous_korea_trading_date(session_date)
+            previous_close = None
+            if prev_date:
+                for ts, close in daily_bars:
+                    if (toss_api._market_local_date_str(ts, ticker) == prev_date
+                            and positive(close)):
+                        previous_close = close
+                        break
         if previous_close is None:
             return None
         quote = minute["indicators"]["quote"][0]
@@ -137,11 +152,11 @@ def _make_request(url, retries=3, delay=2):
             with urllib.request.urlopen(req, context=ctx, timeout=10) as response:
                 if response.status == 200:
                     return json.loads(response.read().decode("utf-8"))
-        except Exception as e:
+        except Exception as exc:
             if attempt < retries - 1:
                 time.sleep(delay)
                 continue
-            raise e
+            print(f"Request failed for {url}: {exc}")
     return None
 
 
@@ -287,13 +302,13 @@ def _get_realtime_price(ticker):
     return current_price, previous_close, currency, market_state
 
 
-def _get_daily_data(ticker):
+def _get_daily_data(ticker, range_str="1y"):
     """
-    Fetch daily OHLCV data (1y range) for technical indicators.
-    Returns: { closes, highs, lows, opens, volumes, timestamps, currency, previous_close }
+    Fetch daily OHLCV data for technical indicators.
+    Returns: { closes, highs, lows, opens, volumes, timestamps, currency, previous_close, instrument_type }
     """
     encoded_ticker = urllib.parse.quote(ticker)
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?range=1y&interval=1d&includePrePost=false"
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?range={range_str}&interval=1d&includePrePost=false"
     
     data = _make_request(url)
     if not data:
@@ -367,6 +382,7 @@ def _get_daily_data(ticker):
                          meta.get("chartPreviousClose"))
 
         cleaned["previous_close"] = prev_close
+        cleaned["instrument_type"] = instrument_type
         return cleaned
         
     except (IndexError, AttributeError, TypeError):
@@ -507,112 +523,86 @@ def _get_weekly_data(ticker):
         return None
 
 
+_highs_cache = {}
+
+
 def fetch_highs_data(ticker):
     """
-    종목의 역대 최고가와 52주 최고가를 가져옵니다.
-    
-    - 역대 최고가: range=max&interval=1d (전체 기간 일봉에서 최고가)
-    - 52주 최고가: range=1y&interval=1d (1년치 일봉에서 최고가)
-    - fallback: meta.fiftyTwoWeekHigh 사용
-    
+    종목의 역대 최고가와 52주 최고가를 전체 일봉 1회 조회로 가져옵니다.
+
+    - 당일 봉은 최고가 계산에서 제외하고 session_high로 분리합니다.
+    - 52주 최고가는 시장 현지 날짜 기준 최근 365일 봉에서 계산합니다.
     반환: {
-        all_time_high: float, all_time_high_date: "YYYY-MM-DD",
-        week52_high: float, week52_high_date: "YYYY-MM-DD",
-        currency: str
+        all_time_high, all_time_high_date, week52_high, week52_high_date,
+        session_high, market_date, currency
     } 또는 None
     """
     ticker = ticker.strip().upper()
     encoded_ticker = urllib.parse.quote(ticker)
+    market_date = toss_api._market_local_date_str(time.time(), ticker)
+    cache_key = (ticker, market_date)
+    cached = _highs_cache.get(cache_key)
+    if cached is not None:
+        return cached
 
-    all_time_high = None
-    all_time_high_date = None
-    week52_high = None
-    week52_high_date = None
-    currency = None
-
-    # ================================================================
-    # 1. 역대 최고가: range=max&interval=1d (전체 기간 일봉)
-    # ================================================================
-    url_max = (
+    cutoff = (datetime.strptime(market_date, "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
+    url = (
         f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}"
-        f"?range=max&interval=1d&includePrePost=false"
+        f"?period1=0&period2={int(time.time()) + 86400}&interval=1d&includePrePost=false"
     )
-    data_max = _make_request(url_max)
+    data = _make_request(url)
+    if not data:
+        return None
 
-    if data_max:
-        try:
-            result = data_max.get("chart", {}).get("result", [{}])[0]
-            meta = result.get("meta", {})
-            currency = meta.get("currency", "USD")
+    try:
+        result = data.get("chart", {}).get("result", [{}])[0]
+        meta = result.get("meta", {})
+        currency = meta.get("currency", "USD")
+        timestamps = result.get("timestamp", [])
+        quote = result.get("indicators", {}).get("quote", [{}])[0]
+        highs = quote.get("high", [])
 
-            timestamps = result.get("timestamp", [])
-            quote = result.get("indicators", {}).get("quote", [{}])[0]
-            highs = quote.get("high", [])
+        all_time_high = None
+        all_time_high_date = None
+        week52_high = None
+        week52_high_date = None
+        session_high = None
 
-            # 유효한 고가 중 최대값과 해당 날짜 계산
-            best_high = None
-            best_ts = None
-            for i in range(len(timestamps)):
-                if i < len(highs) and highs[i] is not None:
-                    if best_high is None or highs[i] > best_high:
-                        best_high = highs[i]
-                        best_ts = timestamps[i]
-
-            if best_high is not None and best_ts is not None:
-                all_time_high = best_high
-                all_time_high_date = time.strftime("%Y-%m-%d", time.gmtime(best_ts))
-        except (IndexError, AttributeError, TypeError):
-            pass
-
-    # ================================================================
-    # 2. 52주 최고가: range=1y&interval=1d (1년치 일봉)
-    # ================================================================
-    url_1y = (
-        f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}"
-        f"?range=1y&interval=1d&includePrePost=false"
-    )
-    data_1y = _make_request(url_1y)
-
-    if data_1y:
-        try:
-            result = data_1y.get("chart", {}).get("result", [{}])[0]
-            meta = result.get("meta", {})
-
-            if currency is None:
-                currency = meta.get("currency", "USD")
-
-            timestamps = result.get("timestamp", [])
-            quote = result.get("indicators", {}).get("quote", [{}])[0]
-            highs = quote.get("high", [])
-
-            # 유효한 고가 중 최대값과 해당 날짜 계산
-            best_high = None
-            best_ts = None
-            for i in range(len(timestamps)):
-                if i < len(highs) and highs[i] is not None:
-                    if best_high is None or highs[i] > best_high:
-                        best_high = highs[i]
-                        best_ts = timestamps[i]
-
-            if best_high is not None and best_ts is not None:
-                week52_high = best_high
-                week52_high_date = time.strftime("%Y-%m-%d", time.gmtime(best_ts))
-            else:
-                # fallback: meta.fiftyTwoWeekHigh
-                week52_high = meta.get("fiftyTwoWeekHigh")
-        except (IndexError, AttributeError, TypeError):
-            pass
+        for i, ts in enumerate(timestamps):
+            if i >= len(highs) or highs[i] is None:
+                continue
+            high = highs[i]
+            if not isinstance(high, (int, float)) or not math.isfinite(high) or high <= 0:
+                continue
+            bar_date = toss_api._market_local_date_str(ts, ticker)
+            if bar_date == market_date:
+                session_high = high if session_high is None else max(session_high, high)
+                continue
+            if all_time_high is None or high > all_time_high:
+                all_time_high = high
+                all_time_high_date = bar_date
+            if bar_date >= cutoff and (week52_high is None or high > week52_high):
+                week52_high = high
+                week52_high_date = bar_date
+    except (IndexError, AttributeError, TypeError, ValueError):
+        return None
 
     if all_time_high is None and week52_high is None:
         return None
 
-    return {
+    result = {
         "all_time_high": all_time_high,
         "all_time_high_date": all_time_high_date,
         "week52_high": week52_high,
         "week52_high_date": week52_high_date,
-        "currency": currency or "USD"
+        "session_high": session_high,
+        "market_date": market_date,
+        "currency": currency or "USD",
     }
+    if len(_highs_cache) > 256:
+        _highs_cache.clear()
+    _highs_cache[cache_key] = result
+    return result
 
 
 def fetch_stock_name(ticker):
@@ -749,7 +739,7 @@ def fetch_stock_data(ticker, price_cache=None):
     
     # 전일 종가: _get_daily_data에서 시장 현지 날짜 기준으로 계산
     previous_close = daily.get("previous_close")
-    if previous_close is None:
+    if previous_close is None and daily.get("instrument_type") not in ("EQUITY", "ETF"):
         previous_close = realtime_prev_close
     
     # 종목명 가져오기

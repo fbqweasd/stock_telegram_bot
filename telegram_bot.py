@@ -74,27 +74,44 @@ class TelegramBot:
             print(f"Telegram API Error on {method}: {e}")
         return None
 
+    @staticmethod
+    def _split_text(text, limit=4000):
+        """Split text on line boundaries so each Telegram message stays under the limit."""
+        parts, rest = [], text
+        while len(rest) > limit:
+            cut = rest.rfind("\n", 0, limit)
+            if cut <= 0:
+                cut = limit
+            parts.append(rest[:cut])
+            rest = rest[cut:].lstrip("\n")
+        parts.append(rest)
+        return parts
+
     def send_message(self, chat_id, text, parse_mode="HTML", reply_to_message_id=None, message_thread_id=None, reply_markup=None):
         """
-        Send message to chat_id.
-        Returns message_id on success, None on failure.
+        Send message to chat_id, splitting long text into multiple messages.
+        Returns the last message_id on success, None on failure.
         """
-        payload = {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": parse_mode
-        }
-        if reply_to_message_id is not None:
-            payload["reply_to_message_id"] = reply_to_message_id
-        if message_thread_id is not None:
-            payload["message_thread_id"] = message_thread_id
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-            
-        result = self._api_call("sendMessage", payload)
-        if result and result.get("ok") and result.get("result"):
-            return result["result"].get("message_id")
-        return None
+        parts = self._split_text(text)
+        last_message_id = None
+        for index, part in enumerate(parts):
+            payload = {
+                "chat_id": chat_id,
+                "text": part,
+                "parse_mode": parse_mode,
+            }
+            if index == 0 and reply_to_message_id is not None:
+                payload["reply_to_message_id"] = reply_to_message_id
+            if message_thread_id is not None:
+                payload["message_thread_id"] = message_thread_id
+            if index == len(parts) - 1 and reply_markup is not None:
+                payload["reply_markup"] = reply_markup
+
+            result = self._api_call("sendMessage", payload)
+            if not (result and result.get("ok") and result.get("result")):
+                return None
+            last_message_id = result["result"].get("message_id")
+        return last_message_id
 
     def delete_message(self, chat_id, message_id):
         """
@@ -420,9 +437,10 @@ class TelegramBot:
             "한국은 1분 지속 확인 후, 미국은 기준 도달 즉시 알립니다. 실제 발동은 거래소 공지로 확인하세요.\n\n"
             "🟢🔴 <b>매수/매도 권장 알림</b>\n"
             "기술적 지표가 <b>STRONG BUY</b> 또는 <b>STRONG SELL</b> 신호를 보일 때\n"
-            "권장 매수/매도 가격과 함께 자동으로 알림을 보내드립니다.\n"
-            "• 🟢🔥 <b>STRONG BUY</b>: 무조건 매수해야 하는 상황 → 권장 매수 가격 제시\n"
-            "• 🔴🔥 <b>STRONG SELL</b>: 무조건 매도해야 하는 상황 → 권장 매도 가격 제시\n"
+            "참고 매수/매도 가격과 함께 자동으로 알림을 보내드립니다.\n"
+            "• 🟢🔥 <b>STRONG BUY</b>: 강한 매수 신호 → 참고 매수 가격 제시\n"
+            "• 🔴🔥 <b>STRONG SELL</b>: 강한 매도 신호 → 참고 매도 가격 제시\n"
+            "기술적 지표 기반 참고 신호이며 수익을 보장하지 않습니다.\n"
             "STRONG BUY/STRONG SELL 각 유형당 하루 <b>1회</b>씩 전송됩니다. (과도한 알림 방지)\n\n"
             "🏆 <b>최고치 돌파 알림</b>\n"
             "등록된 종목 또는 주요 지수(S&P 500, NASDAQ, DOW, KOSPI, KOSDAQ)가\n"
@@ -443,7 +461,8 @@ class TelegramBot:
             return
             
         ticker = arg.upper().strip()
-        self.send_message(chat_id, f"🔍 <code>{ticker}</code>의 유효성을 검증하는 중입니다...",
+        ticker_safe = html.escape(ticker)
+        self.send_message(chat_id, f"🔍 <code>{ticker_safe}</code>의 유효성을 검증하는 중입니다...",
                         reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
         
         # Validate stock ticker from API
@@ -451,7 +470,7 @@ class TelegramBot:
         if not stock_data:
             self.send_message(
                 chat_id, 
-                f"❌ <code>{ticker}</code>는 유효하지 않은 티커이거나 데이터를 가져올 수 없습니다.\n"
+                f"❌ <code>{ticker_safe}</code>는 유효하지 않은 티커이거나 데이터를 가져올 수 없습니다.\n"
                 f"티커명이 올바른지 확인해 주세요. (예: AAPL, 005930.KS)",
                 reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id
             )
@@ -463,13 +482,13 @@ class TelegramBot:
         if success:
             self.send_message(
                 chat_id, 
-                f"✅ <b>{html.escape(stock_name)}</b> (<code>{ticker}</code>)가 성공적으로 등록되었습니다!\n"
-                f"실시간 현재가: <b>{stock_data['current_price']:.2f} {stock_data['currency']}</b>\n"
+                f"✅ <b>{html.escape(str(stock_name))}</b> (<code>{ticker_safe}</code>)가 성공적으로 등록되었습니다!\n"
+                f"실시간 현재가: <b>{stock_data['current_price']:.2f} {html.escape(str(stock_data['currency']))}</b>\n"
                 f"주기적으로 주가를 검사하여 특이사항 발생 시 알림을 보내드릴게요.",
                 reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id
             )
         else:
-            self.send_message(chat_id, f"ℹ️ <code>{ticker}</code>는 이미 등록된 관심 주식입니다.",
+            self.send_message(chat_id, f"ℹ️ <code>{ticker_safe}</code>는 이미 등록된 관심 주식입니다.",
                             reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
 
     def _handle_del(self, chat_id, arg, reply_to_message_id=None, message_thread_id=None):
@@ -479,12 +498,13 @@ class TelegramBot:
             return
             
         ticker = arg.upper().strip()
+        ticker_safe = html.escape(ticker)
         success = database.remove_subscription(chat_id, ticker)
         
         if success:
             # Clear signal history to free up memory
             database.clear_all_signals_for_ticker(chat_id, ticker)
-            self.send_message(chat_id, f"✅ <code>{ticker}</code>가 관심 주식에서 성공적으로 삭제되었습니다.",
+            self.send_message(chat_id, f"✅ <code>{ticker_safe}</code>가 관심 주식에서 성공적으로 삭제되었습니다.",
                             reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
         else:
             self.send_message(chat_id, f"⚠️ 등록되지 않은 티커입니다. 등록 정보는 <b>/list</b> 명령어로 확인해 보세요.",
@@ -553,8 +573,8 @@ class TelegramBot:
                 change_str = self._build_change_str(price, prev_close)
                 rec_str = self._build_recommendation_str(full_data)
 
-                return (f"{idx}. <b>{html.escape(stock_name)}</b> (<code>{ticker}</code>): "
-                        f"{price:.2f} {currency}{change_str}{rec_str}")
+                return (f"{idx}. <b>{html.escape(str(stock_name))}</b> (<code>{html.escape(ticker)}</code>): "
+                        f"{price:.2f} {html.escape(str(currency))}{change_str}{rec_str}")
 
             # 전체 데이터 조회 실패 시: 가벼운 현재가 조회로 폴백
             price_data = price_cache.get(ticker) or stock_api.fetch_current_price_only(ticker)
@@ -564,13 +584,13 @@ class TelegramBot:
                 currency = price_data.get("currency") or "USD"
                 change_str = self._build_change_str(price, prev_close)
 
-                return (f"{idx}. <b>{html.escape(ticker)}</b> (<code>{ticker}</code>): "
-                        f"{price:.2f} {currency}{change_str}")
+                return (f"{idx}. <b>{html.escape(ticker)}</b> (<code>{html.escape(ticker)}</code>): "
+                        f"{price:.2f} {html.escape(str(currency))}{change_str}")
 
-            return f"{idx}. <code>{ticker}</code>: 데이터 로드 실패 ⚠️"
+            return f"{idx}. <code>{html.escape(ticker)}</code>: 데이터 로드 실패 ⚠️"
         except Exception as e:
             print(f"Error building list row for {ticker}: {e}")
-            return f"{idx}. <code>{ticker}</code>: 데이터 로드 실패 ⚠️"
+            return f"{idx}. <code>{html.escape(ticker)}</code>: 데이터 로드 실패 ⚠️"
 
     @staticmethod
     def _build_change_str(price, prev_close):
@@ -682,18 +702,18 @@ class TelegramBot:
                 f"━━━━━━━━━━━━━━━━━━━\n"
                 f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
                 f"📢 추천 등급: <b>{emoji} {html.escape(rec)}</b>\n"
-                f"🎯 예측 신뢰도: <b>{analysis['confidence']}%</b>\n"
+                f"🎯 점수 기반 신뢰도 (확률 아님): <b>{analysis['confidence']}%</b>\n"
                 f"📊 종합 점수: <b>{html.escape(score_interpretation)}</b>\n\n"
                 f"🎯 <b>최적의 매수 목표가:</b>\n"
                 f"👉 <code>{buy_target:.2f} {currency}</code> 이하 추천\n"
                 f"<i>(현재가 대비 {buy_discount:.1f}% 하락 시 매수 기회)</i>\n"
-                f"<i>산출 기준: 볼린저 하단(60%) + 지지선(40%)</i>\n\n"
+                f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n\n"
                 f"🎯 <b>최적의 매도 목표가:</b>\n"
                 f"👉 <code>{sell_target:.2f} {currency}</code> 이상 추천\n"
                 f"<i>(현재가 대비 {sell_premium:.1f}% 상승 시 매도 기회)</i>\n"
-                f"<i>산출 기준: 볼린저 상단(60%) + 저항선(40%)</i>\n"
+                f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n"
                 f"━━━━━━━━━━━━━━━━━━━\n"
-                f"<b>🔍 판단 근거 (6개 지표 분석)</b>\n"
+                f"<b>🔍 판단 근거 (8개 지표 중 상위 5개)</b>\n"
             )
 
             # 신호 설명 추가 (최대 5개)
@@ -853,18 +873,18 @@ class TelegramBot:
             f"🕯 <b>분석 기준:</b> {candle_desc} ({period_desc})\n"
             f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
             f"📢 추천 등급: <b>{emoji} {html.escape(rec)}</b>\n"
-            f"🎯 예측 신뢰도: <b>{analysis['confidence']}%</b>\n"
+            f"🎯 점수 기반 신뢰도 (확률 아님): <b>{analysis['confidence']}%</b>\n"
             f"📊 종합 점수: <b>{html.escape(score_interpretation)}</b>\n\n"
             f"🎯 <b>최적의 매수 목표가 ({candle_desc}):</b>\n"
             f"👉 <code>{buy_target:.2f} {currency}</code> 이하 추천\n"
             f"<i>(현재가 대비 {buy_discount:.1f}% 하락 시 매수 기회)</i>\n"
-            f"<i>산출 기준: {candle_desc} 볼린저 하단(60%) + 지지선(40%)</i>\n\n"
+            f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n\n"
             f"🎯 <b>최적의 매도 목표가 ({candle_desc}):</b>\n"
             f"👉 <code>{sell_target:.2f} {currency}</code> 이상 추천\n"
             f"<i>(현재가 대비 {sell_premium:.1f}% 상승 시 매도 기회)</i>\n"
-            f"<i>산출 기준: {candle_desc} 볼린저 상단(60%) + 저항선(40%)</i>\n"
+            f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
-            f"<b>🔍 판단 근거 (6개 지표, {candle_desc} 기준)</b>\n"
+            f"<b>🔍 판단 근거 (8개 지표 중 상위 5개, {candle_desc} 기준)</b>\n"
         )
         
         # 신호 설명 추가 (최대 5개)
@@ -903,10 +923,12 @@ class TelegramBot:
         sma20 = indicators['sma_20']
         sma50 = indicators['sma_50']
         sma_status = ""
-        if sma20 > sma50:
-            sma_status = "골든크로스 (상승 추세)"
+        if abs(sma20 - sma50) <= max(1e-9, abs(sma50) * 1e-9):
+            sma_status = "SMA20 ≈ SMA50 (중립)"
+        elif sma20 > sma50:
+            sma_status = "SMA20 > SMA50 (상승 추세)"
         else:
-            sma_status = "데드크로스 (하락 추세)"
+            sma_status = "SMA20 < SMA50 (하락 추세)"
         
         # 볼린저 밴드 위치 설명
         bb_lower = indicators['bb_lower']
@@ -1158,7 +1180,7 @@ class TelegramBot:
         except Exception as e:
             self.send_message(
                 chat_id, 
-                f"⚠️ 시장 인덱스 데이터 조회 실패: {str(e)}",
+                f"⚠️ 시장 인덱스 데이터 조회 실패: {html.escape(str(e))}",
                 reply_to_message_id=reply_to_message_id, 
                 message_thread_id=message_thread_id
             )
@@ -1185,7 +1207,7 @@ class TelegramBot:
         
         try:
             # 한국 시장 데이터 가져오기
-            data = market_indices.fetch_korea_market_close_data()
+            data = market_indices.fetch_korea_market_snapshot()
             
             # 리포트 생성
             report_text = market_indices.format_korea_market_close_report(data)
@@ -1201,7 +1223,7 @@ class TelegramBot:
         except Exception as e:
             self.send_message(
                 chat_id, 
-                f"⚠️ 한국 시장 데이터 조회 실패: {str(e)}",
+                f"⚠️ 한국 시장 데이터 조회 실패: {html.escape(str(e))}",
                 reply_to_message_id=reply_to_message_id, 
                 message_thread_id=message_thread_id
             )
@@ -1269,7 +1291,7 @@ class TelegramBot:
 
         try:
             # 주간 리포트 데이터 수집
-            data = weekly_report.fetch_weekly_report_data()
+            data = weekly_report.fetch_weekly_report_data(chat_id)
 
             # 리포트 생성
             report_text = weekly_report.format_weekly_report(data)
@@ -1285,7 +1307,7 @@ class TelegramBot:
         except Exception as e:
             self.send_message(
                 chat_id,
-                f"⚠️ 주간 리포트 생성 실패: {str(e)}",
+                f"⚠️ 주간 리포트 생성 실패: {html.escape(str(e))}",
                 reply_to_message_id=reply_to_message_id,
                 message_thread_id=message_thread_id
             )

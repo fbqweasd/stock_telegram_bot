@@ -35,20 +35,8 @@ def _get_week_range():
     return week_start, week_end
 
 
-def fetch_weekly_report_data():
-    """
-    주간 리포트에 필요한 모든 데이터를 수집합니다.
-
-    반환: {
-        indices: { sp500: {...}, nasdaq: {...}, dow: {...}, kospi: {...}, kosdaq: {...} },
-        stocks: [ { ticker, name, currency, value, week_change, week_change_pct }, ... ],
-        fear_greed: {...},
-        vix: {...},
-        week_start: "YYYY-MM-DD",
-        week_end: "YYYY-MM-DD",
-        timestamp: "..."
-    }
-    """
+def fetch_weekly_report_base():
+    """지수·참고 정보처럼 채팅과 무관한 주간 리포트 데이터를 수집합니다."""
     week_start, week_end = _get_week_range()
 
     result = {
@@ -61,16 +49,33 @@ def fetch_weekly_report_data():
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 9 * 60 * 60))
     }
 
-    # 1. 주요 지수 주간 변동
     try:
         result["indices"] = market_indices.fetch_weekly_indices_data()
     except Exception as e:
         print(f"Error fetching weekly indices data: {e}")
 
-    # 2. 관심 종목 주간 변동 (병렬 조회)
     try:
-        # 모든 구독자의 고유 티커 목록
-        tickers = database.get_unique_tickers()
+        result["fear_greed"] = market_indices.fetch_fear_greed_index()
+        result["vix"] = market_indices.fetch_vix()
+    except Exception as e:
+        print(f"Error fetching reference data: {e}")
+
+    return result
+
+
+def fetch_weekly_report_data(chat_id=None, base=None):
+    """
+    주간 리포트 데이터를 수집합니다.
+
+    chat_id가 주어지면 해당 채팅의 구독 종목만 포함합니다.
+    (자동 월요일 리포트에서 다른 채팅의 관심종목이 노출되지 않도록 분리)
+    """
+    result = dict(base or fetch_weekly_report_base())
+    result["stocks"] = []
+
+    try:
+        tickers = (database.get_user_subscriptions(chat_id)
+                   if chat_id is not None else database.get_unique_tickers())
 
         def _fetch_stock_weekly(ticker):
             try:
@@ -85,13 +90,6 @@ def fetch_weekly_report_data():
                     result["stocks"].append(weekly)
     except Exception as e:
         print(f"Error fetching subscribed stocks weekly data: {e}")
-
-    # 3. 참고 정보 (공포탐욕지수, VIX)
-    try:
-        result["fear_greed"] = market_indices.fetch_fear_greed_index()
-        result["vix"] = market_indices.fetch_vix()
-    except Exception as e:
-        print(f"Error fetching reference data: {e}")
 
     return result
 
@@ -130,9 +128,9 @@ def format_weekly_report(data):
     if stocks:
         lines.append("\n<b>⭐ 관심 종목 주간 변동</b>")
         for stock in stocks:
-            ticker = stock.get("ticker", "")
+            ticker = html.escape(str(stock.get("ticker", "")))
             name = stock.get("name", ticker)
-            currency = stock.get("currency", "USD")
+            currency = html.escape(str(stock.get("currency", "USD")))
             value = stock.get("week_end_price", 0)
             week_change = stock.get("change", 0)
             week_change_pct = stock.get("change_pct", 0)
@@ -149,7 +147,7 @@ def format_weekly_report(data):
     fg = data.get("fear_greed")
     if fg and fg.get("value") is not None:
         value = fg["value"]
-        classification = fg.get("classification", "")
+        classification = html.escape(str(fg.get("classification", "")))
         week_ago = fg.get("week_ago")
         week_change_str = ""
         if week_ago:

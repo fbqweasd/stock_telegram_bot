@@ -158,7 +158,7 @@ def predict_buy_sell_prices(stock_data):
         # 이전 봉의 SMA 값으로 실제 크로스 판정 (버그 수정)
         prev_sma20 = None
         prev_sma50 = None
-        for i in range(len(sma_20) - 1, -1, -1):
+        for i in range(len(sma_20) - 2, -1, -1):
             if sma_20[i] is not None and sma_50[i] is not None:
                 prev_sma20 = sma_20[i]
                 prev_sma50 = sma_50[i]
@@ -211,10 +211,10 @@ def predict_buy_sell_prices(stock_data):
         dist_to_support = abs(current_price - support) / current_price * 100
         dist_to_resistance = abs(current_price - resistance) / current_price * 100
         
-        if dist_to_support < 1.5:  # 지지선 1.5% 이내
+        if dist_to_support < 1.5 and support <= current_price:
             score += sr_weight
             signals.append("지지선 근접 (반등 가능)")
-        elif dist_to_resistance < 1.5:  # 저항선 1.5% 이내
+        elif dist_to_resistance < 1.5 and resistance >= current_price:
             score -= sr_weight
             signals.append("저항선 근접 (조정 가능)")
     
@@ -307,8 +307,10 @@ def predict_buy_sell_prices(stock_data):
     atr_sell_target = current_price + 1.0 * atr_val
     
     # 볼린저/지지저항 기반 목표가 (2차)
-    bb_sr_buy_target = (0.6 * bb_lower) + (0.4 * support)
-    bb_sr_sell_target = (0.6 * bb_upper) + (0.4 * resistance)
+    support_for_target = support if support is not None and support <= current_price else bb_lower
+    resistance_for_target = resistance if resistance is not None and resistance >= current_price else bb_upper
+    bb_sr_buy_target = (0.6 * bb_lower) + (0.4 * support_for_target)
+    bb_sr_sell_target = (0.6 * bb_upper) + (0.4 * resistance_for_target)
     
     # 최종 목표가: ATR 기반과 볼린저/지지저항 기반의 평균
     # ATR이 너무 크면(변동성 높음) 볼린저/지지저항 비중을 높임

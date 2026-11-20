@@ -1,3 +1,4 @@
+import html
 import time
 import threading
 from datetime import timedelta
@@ -26,8 +27,6 @@ class AlertScheduler:
         self.market_guard_thread = None
         self.safeguard_monitor = market_safeguards.MarketGuardMonitor()
         self._stop_event = threading.Event()
-        self.last_extreme_check_date = None
-        self.last_us_market_close_alert_date = None
         self.last_korea_market_close_alert_date = None
 
     def start(self):
@@ -261,17 +260,16 @@ class AlertScheduler:
         try:
             print("📊 Sending weekly market report...")
 
-            # 주간 리포트 데이터 수집
-            data = weekly_report.fetch_weekly_report_data()
-            if data.get("week_start") != week_start:
+            # 채팅과 무관한 데이터는 1회만 조회하고, 종목 목록은 채팅별로 분리
+            base = weekly_report.fetch_weekly_report_base()
+            if base.get("week_start") != week_start:
                 print("Skipping weekly report with an unexpected week_start")
                 return
 
-            # 리포트 생성
-            report_text = weekly_report.format_weekly_report(data)
-
             for chat_id in recipients:
                 try:
+                    data = weekly_report.fetch_weekly_report_data(chat_id, base=base)
+                    report_text = weekly_report.format_weekly_report(data)
                     sent = self._send_alert_with_topic(chat_id, report_text)
                     if sent is not None:
                         database.record_weekly_report_send(chat_id, week_start)
@@ -285,78 +283,66 @@ class AlertScheduler:
 
     def _check_us_market_close_alert(self):
         """
-        미국장 마감 후 (미국 동부 기준 16:00~17:59) 시장 요약 알림을 전송합니다.
-        하루에 한 번만 전송됩니다.
-        휴장일(주말/공휴일)에는 전송하지 않습니다.
+        미국장 마감 후 (미국 동부 기준 16:00~23:59) 시장 요약 알림을 전송합니다.
+        채팅별로 미국 거래일 1회만 전송하며, 휴장일에는 전송하지 않습니다.
         """
-        # 미국 동부 시간 기준
         now_et = market_calendar.get_us_eastern_now()
         today_str = now_et.strftime("%Y-%m-%d")
         hour = now_et.hour
-        
-        # 이미 오늘 보냈으면 스킵
-        if self.last_us_market_close_alert_date == today_str:
+
+        # 미국 동부 시간 16:00 이후에만 전송 (정규장 마감 이후 요약)
+        if hour < 16:
             return
-        
-        # 미국 동부 시간 16:00~17:59 사이에만 전송 (정규장 마감 이후 요약)
-        if not (16 <= hour <= 17):
-            return
-        
+
         # 휴장일(주말/미국 공휴일)에는 알림을 보내지 않음
         if not market_calendar.is_us_trading_day(now_et):
             print("📅 오늘은 미국 시장 휴장일입니다. 마감 요약 알림을 건너뜁니다.")
             return
-        
-        # 구독자가 없으면 스킵
-        if not database.get_all_subscriptions():
+
+        recipients = [chat_id for chat_id in sorted({
+            chat_id for chat_id, _ in database.get_all_subscriptions()
+        }) if database.should_send_alert(chat_id, is_market_wide=True)
+            and not database.has_sent_market_summary(chat_id, "US_CLOSE", today_str)]
+        if not recipients:
             return
-        
+
         try:
             print("🇺🇸 Sending US market close summary...")
-            
-            # 시장 인덱스 데이터 가져오기
+
             data = market_indices.fetch_all_indices()
-            
-            # 리포트 생성
+            indices = data.get("indices") or {}
+            valid = sum(
+                1 for key in ("sp500", "nasdaq", "dow")
+                if isinstance((indices.get(key) or {}).get("value"), (int, float))
+            )
+            if valid < 2:
+                print("US index quotes are not ready; retrying next cycle.")
+                return
+
             report_text = market_indices.format_us_market_close_report(data)
-            
-            # 모든 구독자에게 전송
-            all_subscriptions = database.get_all_subscriptions()
-            sent_to_chats = set()
-            
-            for chat_id, ticker in all_subscriptions:
-                if chat_id in sent_to_chats:
-                    continue
-                
-                # 알람 수신 수준 확인 (시장 알림)
-                if not database.should_send_alert(chat_id, is_market_wide=True):
-                    continue
-                
+
+            failed = False
+            for chat_id in recipients:
                 sent = self._send_alert_with_topic(chat_id, report_text)
                 if sent is None:
+                    failed = True
                     continue
-                sent_to_chats.add(chat_id)
-            
-            self.last_us_market_close_alert_date = today_str
-            print("✅ US market close summary sent successfully.")
-            
+                database.record_market_summary_send(chat_id, "US_CLOSE", today_str)
+
+            print("✅ US market close summary sent successfully." if not failed
+                  else "US market close summary partially sent; retrying failed chats.")
+
         except Exception as e:
             print(f"Error sending US market close summary: {e}")
 
     def _check_korea_market_close_alert(self):
         """
         한국장 마감 후 (한국 시간 15:30 이후) 종가 확인 시 시장 요약을 전송합니다.
-        하루에 한 번만 전송됩니다.
-        휴장일(주말/한국 공휴일)에는 전송하지 않습니다.
+        채팅별로 한국 거래일 1회만 전송하며, 실패한 채팅만 다음 주기에 재시도합니다.
         """
-        # 한국 표준시(KST) 기준
         now_kst = market_calendar.get_korea_now()
         today_str = now_kst.strftime("%Y-%m-%d")
         hour = now_kst.hour
-
-        # 이미 오늘 보냈으면 스킵
-        if self.last_korea_market_close_alert_date == today_str:
-            return
 
         # 종가 반영이 늦어져도 당일에는 다음 주기에 계속 재시도합니다.
         if hour == 15:
@@ -365,46 +351,40 @@ class AlertScheduler:
         elif hour < 15:
             return
 
-        # 휴장일(주말/한국 공휴일)에는 알림을 보내지 않음
         if not market_calendar.is_korea_trading_day(now_kst):
             print("📅 오늘은 한국 시장 휴장일입니다. 마감 요약 알림을 건너뜁니다.")
             return
 
-        # 구독자가 없으면 스킵
-        if not database.get_all_subscriptions():
+        recipients = [chat_id for chat_id in sorted({
+            chat_id for chat_id, _ in database.get_all_subscriptions()
+        }) if database.should_send_alert(chat_id, is_market_wide=True)
+            and not database.has_sent_market_summary(chat_id, "KR_CLOSE", today_str)]
+        if not recipients:
             return
 
         try:
             print("🇰🇷 Sending Korea market close summary...")
 
-            # 시장 인덱스 데이터 가져오기
             data = market_indices.fetch_korea_market_close_data(today_str)
             if not data:
                 print("Korea market closing prices are not ready; retrying next cycle.")
                 return
 
-            # 리포트 생성
             report_text = market_indices.format_korea_market_close_report(data)
 
-            # 모든 구독자에게 전송
-            all_subscriptions = database.get_all_subscriptions()
-            sent_to_chats = set()
-
-            for chat_id, ticker in all_subscriptions:
-                if chat_id in sent_to_chats:
-                    continue
-
-                # 알람 수신 수준 확인 (시장 알림)
-                if not database.should_send_alert(chat_id, is_market_wide=True):
-                    continue
-
+            failed = False
+            for chat_id in recipients:
                 sent = self._send_alert_with_topic(chat_id, report_text)
                 if sent is None:
+                    failed = True
                     continue
-                sent_to_chats.add(chat_id)
+                database.record_market_summary_send(chat_id, "KR_CLOSE", today_str)
 
-            self.last_korea_market_close_alert_date = today_str
-            print("✅ Korea market close summary sent successfully.")
+            if failed:
+                print("Korea market close summary partially sent; retrying failed chats.")
+            else:
+                self.last_korea_market_close_alert_date = today_str
+                print("✅ Korea market close summary sent successfully.")
 
         except Exception as e:
             print(f"Error sending Korea market close summary: {e}")
@@ -412,74 +392,54 @@ class AlertScheduler:
     def _check_extreme_market_conditions(self):
         """
         극단적 시장 조건을 체크하고 알림을 전송합니다.
-        - VIX 30 이상 (시장 공포 극대화)
-        - 공포탐욕지수 15 이하 또는 85 이상
-        - 주요 지수 3% 이상 급등락
-        - 환율 2% 이상 급변동
-        
-        하루에 최대 3번까지 전송 (과도한 알림 방지)
-        휴장일(주말/공휴일)에는 체크하지 않습니다.
+        - VIX 25 이상 경계 / 30 이상 공포, ±10% 급등락
+        - 공포탐욕지수 15/25/75/85 경계
+        - 미국·한국 주요 지수 ±2% 급등락
+        - 환율 ±2%, 미국 10년물 ±0.1%p, 달러 인덱스 ±1%
+        채팅별로 한국 거래일 1회만 전송합니다.
         """
-        kst_offset = 9 * 60 * 60
-        now_kst = time.gmtime(time.time() + kst_offset)
-        today_str = time.strftime("%Y-%m-%d", now_kst)
-        hour = now_kst.tm_hour
-        
-        # 이미 오늘 3번 보냈으면 스킵
-        if self.last_extreme_check_date == today_str:
-            return
-        
+        now_kst = market_calendar.get_korea_now()
+        today_str = now_kst.strftime("%Y-%m-%d")
+        hour = now_kst.hour
+
         # 장 시간 중에만 체크 (한국 시간 9:00~16:00)
         if hour < 9 or hour >= 16:
             return
-        
-        # 휴장일(주말/미국 공휴일)에는 알림을 보내지 않음
-        if not market_calendar.is_us_trading_day():
+
+        if not market_calendar.is_korea_trading_day(now_kst):
             return
-        
-        # 구독자가 없으면 스킵
-        if not database.get_all_subscriptions():
+
+        recipients = [chat_id for chat_id in sorted({
+            chat_id for chat_id, _ in database.get_all_subscriptions()
+        }) if database.should_send_alert(chat_id, is_market_wide=True)
+            and not database.has_sent_market_summary(chat_id, "EXTREME", today_str)]
+        if not recipients:
             return
-        
+
         try:
-            # 시장 인덱스 데이터 가져오기
             data = market_indices.fetch_all_indices()
-            
-            # 극단 조건 체크
+            data["indices"].update(market_indices.fetch_korea_market_indices())
+
             extreme_alerts = market_indices.check_extreme_conditions(data)
-            
             if not extreme_alerts:
                 return
-            
-            # 알림 생성
-            alert_text = "<b>🚨 극단적 시장 조건 감지</b>\n"
-            alert_text += f"⏱ 시간: <code>{time.strftime('%Y-%m-%d %H:%M', now_kst)}</code>\n"
-            alert_text += "━━━━━━━━━━━━━━━━━━━\n\n"
-            
-            for alert_type, message in extreme_alerts:
-                alert_text += f"{message}\n"
-            
 
-            
-            # 모든 구독자에게 전송
-            all_subscriptions = database.get_all_subscriptions()
-            sent_to_chats = set()
-            
-            for chat_id, ticker in all_subscriptions:
-                if chat_id in sent_to_chats:
-                    continue
-                # 알람 수신 수준 확인 (시장 알림)
-                if not database.should_send_alert(chat_id, is_market_wide=True):
-                    continue
-                
+            alert_text = "<b>🚨 극단적 시장 조건 감지</b>\n"
+            alert_text += f"⏱ 시간: <code>{now_kst.strftime('%Y-%m-%d %H:%M')}</code>\n"
+            alert_text += "━━━━━━━━━━━━━━━━━━━\n\n"
+            for _alert_type, message in extreme_alerts:
+                alert_text += f"{message}\n"
+
+            sent_chats = 0
+            for chat_id in recipients:
                 sent = self._send_alert_with_topic(chat_id, alert_text)
                 if sent is None:
                     continue
-                sent_to_chats.add(chat_id)
-            
-            self.last_extreme_check_date = today_str
-            print(f"⚠️ Extreme market alert sent: {len(extreme_alerts)} conditions detected.")
-            
+                database.record_market_summary_send(chat_id, "EXTREME", today_str)
+                sent_chats += 1
+
+            print(f"⚠️ Extreme market alert: {len(extreme_alerts)} conditions to {sent_chats} chats.")
+
         except Exception as e:
             print(f"Error checking extreme market conditions: {e}")
 
@@ -487,7 +447,7 @@ class AlertScheduler:
         """
         주요 지수(S&P 500, NASDAQ, DOW, KOSPI, KOSDAQ)의
         역대 최고가 또는 52주 최고가 돌파를 감지하고 알림을 전송합니다.
-        동일한 (지수, 유형) 조합은 하루에 1번만 알림을 전송합니다.
+        동일한 (지수, 유형) 조합은 시장 현지 날짜 기준 하루에 1번만 전송합니다.
         휴장일(주말/공휴일)에는 실시간 조회를 하지 않습니다.
         """
         # 구독자가 없으면 스킵
@@ -501,9 +461,8 @@ class AlertScheduler:
             print("📅 오늘은 한국/미국 시장 모두 휴장일입니다. 지수 최고치 조회를 건너뜁니다.")
             return
 
-        # 오늘 날짜 (KST 기준)
-        kst_offset = 9 * 60 * 60
-        today_str = time.strftime("%Y-%m-%d", time.gmtime(time.time() + kst_offset))
+        today_kst = now_kst.strftime("%Y-%m-%d")
+        today_et = now_et.strftime("%Y-%m-%d")
 
         try:
             # 지수 최고치 데이터 가져오기
@@ -511,52 +470,60 @@ class AlertScheduler:
             if not highs_data:
                 return
 
-            # 현재 지수 값 가져오기
+            # 현재가와 당일 고가 중 더 높은 값을 돌파 판정에 사용
             current_prices = {}
-            indices_data = market_indices.fetch_market_indices()
-            for key, idx_data in indices_data.items():
-                current_prices[key] = idx_data.get("value")
-
-            # 한국 지수 현재 값
-            korea_data = market_indices.fetch_korea_market_indices()
-            for key, idx_data in korea_data.items():
-                current_prices[key] = idx_data.get("value")
+            for key, idx_data in market_indices.fetch_market_indices().items():
+                values = [v for v in (idx_data.get("value"), idx_data.get("day_high"))
+                          if isinstance(v, (int, float)) and v > 0]
+                current_prices[key] = max(values) if values else None
+            for key, idx_data in market_indices.fetch_korea_market_indices().items():
+                values = [v for v in (idx_data.get("value"), idx_data.get("day_high"))
+                          if isinstance(v, (int, float)) and v > 0]
+                current_prices[key] = max(values) if values else None
 
             # 최고치 돌파 감지
             breakouts = market_indices.check_index_high_breakouts(highs_data, current_prices)
             if not breakouts:
                 return
 
-            # 알림 생성
-            alert_text = "<b>🏆 지수 최고치 돌파 알림</b>\n"
-            alert_text += f"⏱ 시간: <code>{time.strftime('%Y-%m-%d %H:%M', time.gmtime(time.time() + kst_offset))}</code>\n"
-            alert_text += "━━━━━━━━━━━━━━━━━━━\n\n"
+            def alert_date(breakout):
+                return today_kst if breakout["key"] in ("kospi", "kosdaq") else today_et
 
-            for breakout_type, message in breakouts:
-                alert_text += f"{message}\n"
-
-            # 모든 구독자에게 전송 (하루 1번 제한)
             all_subscriptions = database.get_all_subscriptions()
-            sent_to_chats = set()
+            recipients = []
+            for chat_id, _ticker in all_subscriptions:
+                if chat_id not in recipients:
+                    recipients.append(chat_id)
 
-            for chat_id, ticker in all_subscriptions:
-                if chat_id in sent_to_chats:
-                    continue
-                # 알람 수신 수준 확인 (시장 알림)
+            sent_chats = 0
+            for chat_id in recipients:
                 if not database.should_send_alert(chat_id, is_market_wide=True):
                     continue
 
-                # 오늘 이미 최고치 알림을 보냈는지 확인
-                if database.has_sent_high_breakout_alert(chat_id, "INDEX", "ALL", today_str):
+                pending = [
+                    breakout for breakout in breakouts
+                    if not database.has_sent_high_breakout_alert(
+                        chat_id, f"INDEX:{breakout['key']}", breakout["type"], alert_date(breakout))
+                ]
+                if not pending:
                     continue
+
+                alert_text = "<b>🏆 지수 최고치 돌파 알림</b>\n"
+                alert_text += f"⏱ 시간: <code>{now_kst.strftime('%Y-%m-%d %H:%M')}</code>\n"
+                alert_text += "━━━━━━━━━━━━━━━━━━━\n\n"
+                for breakout in pending:
+                    alert_text += f"{breakout['message']}\n"
 
                 sent = self._send_alert_with_topic(chat_id, alert_text)
                 if sent is None:
                     continue
-                database.record_high_breakout_alert(chat_id, "INDEX", "ALL", today_str, 0)
-                sent_to_chats.add(chat_id)
+                for breakout in pending:
+                    database.record_high_breakout_alert(
+                        chat_id, f"INDEX:{breakout['key']}", breakout["type"],
+                        alert_date(breakout), breakout["breakout_price"])
+                sent_chats += 1
 
-            print(f"🏆 Index high breakout alert sent: {len(breakouts)} breakouts detected.")
+            print(f"🏆 Index high breakout alert sent: {len(breakouts)} breakouts to {sent_chats} chats.")
 
         except Exception as e:
             print(f"Error checking index high breakouts: {e}")
@@ -564,7 +531,8 @@ class AlertScheduler:
     def _check_stock_high_breakouts(self, ticker, stock_data):
         """
         개별 종목의 역대 최고가 또는 52주 최고가 돌파를 감지하고 알림을 전송합니다.
-        동일한 (티커, 유형) 조합은 하루에 1번만 알림을 전송합니다.
+        당일 고가(session_high)를 현재가와 함께 돌파 판정에 사용하고,
+        동일한 (티커, 유형) 조합은 시장 현지 날짜 기준 하루에 1번만 전송합니다.
         """
         current_price = stock_data.get("current_price")
         if current_price is None or current_price <= 0:
@@ -575,9 +543,7 @@ class AlertScheduler:
         if not subscribers:
             return
 
-        # 오늘 날짜 (KST 기준)
-        kst_offset = 9 * 60 * 60
-        today_str = time.strftime("%Y-%m-%d", time.gmtime(time.time() + kst_offset))
+        today_str = toss_api._market_local_date_str(time.time(), ticker)
 
         try:
             # 최고치 데이터 가져오기
@@ -585,19 +551,30 @@ class AlertScheduler:
             if not highs_data:
                 return
 
-            stock_name = stock_data.get("name", ticker)
-            currency = stock_data.get("currency", "USD")
+            session_high = highs_data.get("session_high")
+            candidates = [v for v in (current_price, session_high)
+                          if isinstance(v, (int, float)) and v > 0]
+            breakout_price = max(candidates) if candidates else current_price
+
+            stock_name = html.escape(str(stock_data.get("name", ticker)))
+            ticker_safe = html.escape(str(ticker))
+            currency = html.escape(str(stock_data.get("currency", "USD")))
+            session_line = (
+                f"📊 당일 고가: {session_high:.2f} {currency}\n"
+                if isinstance(session_high, (int, float)) and session_high > 0 else ""
+            )
 
             # 역대 최고가 돌파 체크
             all_time_high = highs_data.get("all_time_high")
             all_time_high_date = highs_data.get("all_time_high_date")
 
-            if all_time_high is not None and current_price > all_time_high:
-                pct_above = ((current_price - all_time_high) / all_time_high) * 100
+            if all_time_high is not None and breakout_price > all_time_high:
+                pct_above = ((breakout_price - all_time_high) / all_time_high) * 100
                 alert_text = (
-                    f"<b>🏆 [{stock_name}] 역대 최고가 돌파!</b>\n"
+                    f"<b>🏆 [{stock_name}] ({ticker_safe}) 역대 최고가 돌파!</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━\n"
-                    f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
+                    f"💵 최근 확인가: <b>{current_price:.2f} {currency}</b>\n"
+                    f"{session_line}"
                     f"📈 기존 역대 최고가: {all_time_high:.2f} {currency} ({all_time_high_date or 'N/A'})\n"
                     f"📊 돌파 폭: <b>+{pct_above:.2f}%</b>"
                 )
@@ -612,22 +589,24 @@ class AlertScheduler:
                     sent = self._send_alert_with_topic(chat_id, alert_text)
                     if sent is None:
                         continue
-                    database.record_high_breakout_alert(chat_id, ticker, "ALL_TIME_HIGH", today_str, current_price)
+                    database.record_high_breakout_alert(
+                        chat_id, ticker, "ALL_TIME_HIGH", today_str, breakout_price)
 
             # 52주 최고가 돌파 체크 (역대 최고가와 다를 때만)
             week52_high = highs_data.get("week52_high")
             week52_high_date = highs_data.get("week52_high_date")
 
-            if week52_high is not None and current_price > week52_high:
+            if week52_high is not None and breakout_price > week52_high:
                 # 역대 최고가도 돌파한 경우에는 52주 알림은 생략 (중복 방지)
-                if all_time_high is not None and current_price > all_time_high:
+                if all_time_high is not None and breakout_price > all_time_high:
                     return
 
-                pct_above = ((current_price - week52_high) / week52_high) * 100
+                pct_above = ((breakout_price - week52_high) / week52_high) * 100
                 alert_text = (
-                    f"<b>📈 [{stock_name}] 52주 최고가 돌파!</b>\n"
+                    f"<b>📈 [{stock_name}] ({ticker_safe}) 52주 최고가 돌파!</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━\n"
-                    f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
+                    f"💵 최근 확인가: <b>{current_price:.2f} {currency}</b>\n"
+                    f"{session_line}"
                     f"📈 기존 52주 최고가: {week52_high:.2f} {currency} ({week52_high_date or 'N/A'})\n"
                     f"📊 돌파 폭: <b>+{pct_above:.2f}%</b>"
                 )
@@ -642,10 +621,20 @@ class AlertScheduler:
                     sent = self._send_alert_with_topic(chat_id, alert_text)
                     if sent is None:
                         continue
-                    database.record_high_breakout_alert(chat_id, ticker, "WEEK52_HIGH", today_str, current_price)
+                    database.record_high_breakout_alert(
+                        chat_id, ticker, "WEEK52_HIGH", today_str, breakout_price)
 
         except Exception as e:
             print(f"Error checking high breakouts for {ticker}: {e}")
+
+    def _is_ticker_session_started(self, ticker):
+        """정규장이 시작된 뒤인지 확인합니다 (마감 후에도 True)."""
+        ticker_upper = ticker.upper()
+        if ticker_upper.endswith(".KS") or ticker_upper.endswith(".KQ"):
+            now = market_calendar.get_korea_now()
+            return (now.hour, now.minute) >= (9, 0)
+        now = market_calendar.get_us_eastern_now()
+        return (now.hour, now.minute) >= (9, 30)
 
     def _is_ticker_trading_day(self, ticker):
         """
@@ -688,10 +677,12 @@ class AlertScheduler:
                     print(f"Skipping {ticker} scan - could not retrieve stock data.")
                     continue
 
-                # 최고치 돌파 체크
+                # 신고가 알림은 직전 완료 세션 기준이므로 장전에도 유효합니다.
                 self._check_stock_high_breakouts(ticker, stock_data)
 
-                self._process_ticker_alerts(ticker, stock_data)
+                # 일봉 기술 신호는 정규장 시작 전에는 보내지 않습니다.
+                if self._is_ticker_session_started(ticker):
+                    self._process_ticker_alerts(ticker, stock_data)
                 # Yahoo Finance 사용 시에만 API 요청 제한을 피하기 위한 쿨다운 유지
                 # (토스 Open API는 초당 15~20회 허용이라 종목 간 대기가 불필요함)
                 if not toss_api.is_configured():
@@ -704,13 +695,12 @@ class AlertScheduler:
         Evaluates technical criteria for a single ticker and alerts subscribers.
         Also checks price change % alerts.
         """
-        # 오늘 날짜 (KST 기준) - 기술적 신호 하루 1회 제한에 사용
-        kst_offset = 9 * 60 * 60
-        today_str = time.strftime("%Y-%m-%d", time.gmtime(time.time() + kst_offset))
+        # 시장 현지 날짜 - 기술적 신호 하루 1회 제한에 사용
+        today_str = toss_api._market_local_date_str(time.time(), ticker)
 
         closes = stock_data["closes"]
         current_price = stock_data["current_price"]
-        currency = stock_data["currency"]
+        currency = html.escape(str(stock_data["currency"]))
 
         # Get all users subscribed to this specific ticker
         subscribers = database.get_subscribers_for_ticker(ticker)
@@ -862,7 +852,8 @@ class AlertScheduler:
                 self._clear_event_for_all(subscribers, ticker, "SMA_120_OVER")
 
         # Process and dispatch each triggered event to users
-        stock_name = stock_data.get("name", ticker)
+        stock_name = html.escape(str(stock_data.get("name", ticker)))
+        ticker_safe = html.escape(str(ticker))
         
         for event_info in events.values():
             sig_type = event_info["type"]
@@ -883,7 +874,7 @@ class AlertScheduler:
                     # User hasn't been alerted about this current signal cycle yet
                     alert_text = (
                         f"<b>🔔 {event_info['title']}</b>\n"
-                        f"종목: <b>{stock_name}</b> ({ticker})\n"
+                        f"종목: <b>{stock_name}</b> ({ticker_safe})\n"
                         f"시간: <code>{time.strftime('%Y-%m-%d %H:%M:%S')}</code>\n\n"
                         f"{event_info['msg']}"
                     )
@@ -896,16 +887,16 @@ class AlertScheduler:
                     # 하루 1회 제한 기록
                     database.record_signal_alert(chat_id, ticker, sig_type, today_str, price_now)
 
-        # --- 매수/매도 권장 알림 (STRONG BUY / STRONG SELL) ---
-        # 무조건 사야하거나 팔아야하는 상황에 권장 가격을 제시하며 알림
+        # --- 매수/매도 참고 알림 (STRONG BUY / STRONG SELL) ---
+        # 기술적 지표가 강한 방향성을 보일 때 참고 가격을 제시하며 알림
         # 유형(STRONG_BUY/STRONG_SELL)당 하루 1회만 전송
         self._check_recommendation_alerts(ticker, stock_data, subscribers)
 
     def _check_recommendation_alerts(self, ticker, stock_data, subscribers):
         """
-        STRONG BUY / STRONG SELL 신호를 감지하여 권장 가격과 함께 알림을 전송합니다.
-        - STRONG BUY: 무조건 매수해야 하는 상황 → 매수 권장 가격 제시
-        - STRONG SELL: 무조건 매도해야 하는 상황 → 매도 권장 가격 제시
+        STRONG BUY / STRONG SELL 신호를 감지하여 참고 가격과 함께 알림을 전송합니다.
+        - STRONG BUY: 강한 매수 신호 → 참고 매수 가격 제시
+        - STRONG SELL: 강한 매도 신호 → 참고 매도 가격 제시
         유형(STRONG_BUY/STRONG_SELL)별로 하루 1회만 전송됩니다.
         """
         try:
@@ -924,20 +915,20 @@ class AlertScheduler:
             sell_target = analysis["sell_target"]
             stop_loss = analysis.get("stop_loss", 0)
             confidence = analysis["confidence"]
-            currency = analysis["currency"]
-            stock_name = stock_data.get("name", ticker)
+            currency = html.escape(str(analysis["currency"]))
+            stock_name = html.escape(str(stock_data.get("name", ticker)))
+            ticker_safe = html.escape(str(ticker))
 
-            # 오늘 날짜 (KST 기준)
-            kst_offset = 9 * 60 * 60
-            today_str = time.strftime("%Y-%m-%d", time.gmtime(time.time() + kst_offset))
+            # 시장 현지 날짜
+            today_str = toss_api._market_local_date_str(time.time(), ticker)
 
             # 알림 유형 결정
             if recommendation == "STRONG BUY":
                 alert_type = "STRONG_BUY"
                 emoji = "🟢🔥"
-                title = "무조건 매수 권장!"
+                title = "강한 매수 신호"
                 action_desc = (
-                    f"🎯 <b>권장 매수 가격:</b> <code>{buy_target:.2f} {currency}</code> 이하\n"
+                    f"🎯 <b>참고 매수 가격:</b> <code>{buy_target:.2f} {currency}</code> 이하\n"
                     f"<i>(현재가 {current_price:.2f} {currency} 대비 {(current_price - buy_target) / current_price * 100:.1f}% 하락 시 매수 기회)</i>\n"
                 )
                 if stop_loss > 0:
@@ -945,9 +936,9 @@ class AlertScheduler:
             else:  # STRONG SELL
                 alert_type = "STRONG_SELL"
                 emoji = "🔴🔥"
-                title = "무조건 매도 권장!"
+                title = "강한 매도 신호"
                 action_desc = (
-                    f"🎯 <b>권장 매도 가격:</b> <code>{sell_target:.2f} {currency}</code> 이상\n"
+                    f"🎯 <b>참고 매도 가격:</b> <code>{sell_target:.2f} {currency}</code> 이상\n"
                     f"<i>(현재가 {current_price:.2f} {currency} 대비 {(sell_target - current_price) / current_price * 100:.1f}% 상승 시 매도 기회)</i>\n"
                 )
 
@@ -958,11 +949,11 @@ class AlertScheduler:
                 signal_summary = "\n".join(f"• {sig}" for sig in signals[:3])
 
             alert_text = (
-                f"<b>{emoji} [{stock_name}] ({ticker}) {title}</b>\n"
+                f"<b>{emoji} [{stock_name}] ({ticker_safe}) {title}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━\n"
                 f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
                 f"📢 추천 등급: <b>{emoji} {recommendation}</b>\n"
-                f"🎯 예측 신뢰도: <b>{confidence}%</b>\n"
+                f"🎯 점수 기반 신뢰도 (확률 아님): <b>{confidence}%</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━\n"
                 f"{action_desc}"
             )
@@ -973,6 +964,7 @@ class AlertScheduler:
                     f"<b>🔍 판단 근거</b>\n"
                     f"{signal_summary}\n"
                 )
+            alert_text += "\n<i>기술적 지표 기반 참고 신호이며 수익을 보장하지 않습니다.</i>"
 
             # 각 구독자에게 전송 (유형당 하루 1회 제한)
             for chat_id in subscribers:

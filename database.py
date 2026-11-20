@@ -170,6 +170,17 @@ def init_db():
             )
         """)
 
+        # Market summary sends: one per chat per alert type per market date
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS market_summary_sends (
+                chat_id INTEGER NOT NULL,
+                alert_type TEXT NOT NULL,
+                alert_date TEXT NOT NULL,
+                sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, alert_type, alert_date)
+            )
+        """)
+
         # Recommendation alerts: STRONG BUY/STRONG SELL tracking
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS recommendation_alerts (
@@ -401,6 +412,46 @@ def record_market_event_send(chat_id, event_key):
         cursor.execute(
             "INSERT OR IGNORE INTO market_event_sends (chat_id, event_key) VALUES (?, ?)",
             (chat_id, event_key),
+        )
+        conn.commit()
+
+
+def has_sent_high_breakout_alert(chat_id, ticker, alert_type, alert_date):
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM high_breakout_alerts "
+            "WHERE chat_id = ? AND ticker = ? AND alert_type = ? AND alert_date = ?",
+            (chat_id, ticker, alert_type, alert_date),
+        ).fetchone()
+        return row is not None
+
+
+def record_high_breakout_alert(chat_id, ticker, alert_type, alert_date, price):
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO high_breakout_alerts "
+            "(chat_id, ticker, alert_type, alert_date, price) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, ticker, alert_type, alert_date, price),
+        )
+        conn.commit()
+
+
+def has_sent_market_summary(chat_id, alert_type, alert_date):
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM market_summary_sends "
+            "WHERE chat_id = ? AND alert_type = ? AND alert_date = ?",
+            (chat_id, alert_type, alert_date),
+        ).fetchone()
+        return row is not None
+
+
+def record_market_summary_send(chat_id, alert_type, alert_date):
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO market_summary_sends (chat_id, alert_type, alert_date) "
+            "VALUES (?, ?, ?)",
+            (chat_id, alert_type, alert_date),
         )
         conn.commit()
 

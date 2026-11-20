@@ -46,49 +46,11 @@ def _easter(year):
     return datetime(year, month, day)
 
 
-def _get_observed_date(month, day, year):
-    """
-    Get observed market holiday date per NYSE rules:
-    Saturday holidays -> preceding Friday
-    Sunday holidays -> following Monday
-    """
-    holiday = datetime(year, month, day)
-    if holiday.weekday() == 5:      # Saturday
-        return holiday - timedelta(days=1)
-    elif holiday.weekday() == 6:    # Sunday
-        return holiday + timedelta(days=1)
-    return holiday
-
-
-def _is_observed_market_holiday(date):
-    """Check if date is a US market holiday."""
-    year = date.year
-    today = date.date()
-
-    fixed_holidays = [
-        (year, 1, 1),      # New Year's Day
-        (year, 6, 19),     # Juneteenth
-        (year, 7, 4),      # Independence Day
-        (year, 12, 25),    # Christmas
-        (year + 1, 1, 1),  # Next Year's New Year
-    ]
-    for y, m, d in fixed_holidays:
-        if _get_observed_date(m, d, y).date() == today:
-            return True
-
-    weekday_holidays = [
-        _nth_weekday(year, 1, MONDAY, 3),    # MLK Day
-        _nth_weekday(year, 2, MONDAY, 3),    # Presidents' Day
-        _last_weekday(year, 5, MONDAY),      # Memorial Day
-        _nth_weekday(year, 9, MONDAY, 1),    # Labor Day
-        _nth_weekday(year, 11, 3, 4),        # Thanksgiving
-        _easter(year) - timedelta(days=2),   # Good Friday
-    ]
-    for holiday in weekday_holidays:
-        if holiday.date() == today:
-            return True
-
-    return False
+def _holiday_set(market, year):
+    """Return {date: name} holidays for a market, sourced from market_events."""
+    # Lazy import: market_events imports this module for shared date helpers.
+    from market_events import holidays_for_year, load_overrides
+    return holidays_for_year(market, year, load_overrides())
 
 
 def _is_us_dst(dt):
@@ -118,15 +80,10 @@ def is_us_trading_day(now_et=None):
     if now_et is None:
         now_et = get_us_eastern_now()
 
-    # 주말 제외
     if now_et.weekday() >= 5:
         return False
 
-    # 공휴일 제외
-    if _is_observed_market_holiday(now_et):
-        return False
-
-    return True
+    return now_et.date() not in _holiday_set("US", now_et.year)
 
 
 
@@ -183,51 +140,6 @@ KOREA_LUNAR_HOLIDAYS = {
 }
 
 
-def _korea_observed_date(month, day, year):
-    """
-    한국 대체공휴일(휴장일): 공휴일이 주말(토/일)이면 다음 평일이 대체 휴장일이 됩니다.
-    """
-    holiday = datetime(year, month, day)
-    if holiday.weekday() < 5:  # 평일이면 그대로
-        return holiday
-    # 주말이면 다음 평일로 이동 (대체공휴일)
-    next_day = holiday + timedelta(days=1)
-    while next_day.weekday() >= 5:
-        next_day += timedelta(days=1)
-    return next_day
-
-
-def _is_korea_market_holiday(date):
-    """
-    주어진 날짜가 한국 증시 공휴일(휴장일)인지 확인합니다.
-    양력 고정 공휴일 + 음력 공휴일(설날/추석/부처님오신날) 포함.
-    """
-    year = date.year
-
-    # 음력 공휴일 (연휴 포함 날짜로 직접 명시)
-    if year in KOREA_LUNAR_HOLIDAYS:
-        for h in KOREA_LUNAR_HOLIDAYS[year]:
-            if h.date() == date:
-                return True
-
-    # 양력 고정 공휴일 (대체공휴일 포함)
-    fixed_holidays = [
-        (year, 1, 1),    # 신정
-        (year, 3, 1),    # 삼일절
-        (year, 5, 5),    # 어린이날
-        (year, 6, 6),    # 현충일
-        (year, 8, 15),   # 광복절
-        (year, 10, 3),   # 개천절
-        (year, 10, 9),   # 한글날
-        (year, 12, 25),  # 기독탄신일
-    ]
-    for y, m, d in fixed_holidays:
-        if _korea_observed_date(m, d, y).date() == date:
-            return True
-
-    return False
-
-
 def is_korea_trading_day(now_kst=None):
     """
     현재(한국 표준시 기준)가 한국 증시 거래일인지 확인합니다.
@@ -236,15 +148,17 @@ def is_korea_trading_day(now_kst=None):
     if now_kst is None:
         now_kst = get_korea_now()
 
-    # 주말 제외
     if now_kst.weekday() >= 5:
         return False
 
-    # 공휴일 제외
-    if _is_korea_market_holiday(now_kst.date()):
-        return False
+    try:
+        holidays = _holiday_set("KR", now_kst.year)
+    except (ValueError, OSError) as exc:
+        # No lunar data or a broken overrides file: stay permissive but visible.
+        print(f"Korean calendar unavailable ({exc}); falling back to weekdays")
+        return True
 
-    return True
+    return now_kst.date() not in holidays
 
 
 if __name__ == "__main__":

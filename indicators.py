@@ -96,7 +96,7 @@ def calculate_rsi(prices, period=14):
     avg_loss = sum(losses[:period]) / period
     
     if avg_loss == 0:
-        rsi[period] = 100
+        rsi[period] = 50 if avg_gain == 0 else 100
     else:
         rs = avg_gain / avg_loss
         rsi[period] = 100 - (100 / (1 + rs))
@@ -110,7 +110,7 @@ def calculate_rsi(prices, period=14):
         avg_loss = (avg_loss * (period - 1) + loss) / period
         
         if avg_loss == 0:
-            rsi[i] = 100
+            rsi[i] = 50 if avg_gain == 0 else 100
         else:
             rs = avg_gain / avg_loss
             rsi[i] = 100 - (100 / (1 + rs))
