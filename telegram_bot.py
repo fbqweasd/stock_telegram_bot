@@ -1,6 +1,7 @@
 import urllib.request
+import urllib.error
 import json
-import ssl
+import re
 import time
 import threading
 import html
@@ -15,6 +16,7 @@ import weekly_report
 import market_events
 import market_calendar
 import market_safeguards
+import net
 
 # Telegram BotCommand list for auto-complete menu
 COMMANDS = [
@@ -35,6 +37,16 @@ COMMANDS = [
     {"command": "events", "description": "사이드카·서킷브레이커 등 시장 안전장치 현황"},
 ]
 
+PREDICTION_TIMEFRAMES = {
+    "daily": {"candle": "일봉", "period": "일봉(수일~수개월)", "sma": "20일/50일선",
+              "bb": "볼린저밴드(20일)", "rsi": "RSI(14일)", "sr": "지지/저항선(20일)"},
+    "short": {"candle": "5분봉", "period": "단기(수시간~1일)", "sma": "20봉/50봉선",
+              "bb": "볼린저밴드(20봉)", "rsi": "RSI(14봉)", "sr": "지지/저항선(20봉)"},
+    "weekly": {"candle": "주봉", "period": "장기(수주~3개월)", "sma": "20주/50주선",
+               "bb": "볼린저밴드(20주)", "rsi": "RSI(14주)", "sr": "지지/저항선(20주)"},
+}
+
+
 class TelegramBot:
     def __init__(self):
         self.token = TELEGRAM_BOT_TOKEN
@@ -43,36 +55,61 @@ class TelegramBot:
         self.is_running = False
         self.polling_thread = None
         self._stop_event = threading.Event()
-        self.ssl_context = ssl.create_default_context()
-        self.ssl_context.check_hostname = False
-        self.ssl_context.verify_mode = ssl.CERT_NONE
+        self.ssl_context = net.build_ssl_context()
+        self._handler_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tg-handler")
         
     def _api_call(self, method, data=None):
-        """Make HTTP request to Telegram Bot API."""
+        """Make HTTP request to Telegram Bot API, retrying rate limits and transport errors."""
         if not self.token:
             print("Telegram Bot Token is not configured. API call skipped.")
             return None
-            
+
         url = f"{self.base_url}/{method}"
         headers = {"Content-Type": "application/json"}
-        
+
         req_data = None
         if data:
             req_data = json.dumps(data).encode("utf-8")
-            
-        req = urllib.request.Request(url, data=req_data, headers=headers, method="POST" if data else "GET")
-        
-        try:
-            with urllib.request.urlopen(req, context=self.ssl_context, timeout=25) as response:
-                if response.status == 200:
+
+        for attempt in range(3):
+            req = urllib.request.Request(url, data=req_data, headers=headers, method="POST" if data else "GET")
+            try:
+                with urllib.request.urlopen(req, context=self.ssl_context, timeout=25) as response:
+                    if response.status != 200:
+                        print(f"Telegram API Error on {method}: HTTP Error {response.status}: "
+                              f"{response.read().decode('utf-8')}")
+                        return None
                     return json.loads(response.read().decode("utf-8"))
-                else:
-                    print(f"Telegram API Error on {method}: HTTP Error {response.status}: {response.read().decode('utf-8')}")
-        except urllib.error.HTTPError as e:
-            print(f"Telegram API Error on {method}: HTTP Error {e.code}: {e.reason} - {e.file.read().decode('utf-8')}")
-        except Exception as e:
-            print(f"Telegram API Error on {method}: {e}")
+            except urllib.error.HTTPError as e:
+                body = None
+                try:
+                    body = json.loads(e.read().decode("utf-8"))
+                except Exception:
+                    body = None
+                if not isinstance(body, dict):
+                    print(f"Telegram API Error on {method}: HTTP Error {e.code}: {e.reason}")
+                    return None
+                if body.get("error_code") == 429 and attempt < 2:
+                    retry_after = body.get("parameters", {}).get("retry_after")
+                    try:
+                        delay = min(60, max(1, int(retry_after)))
+                    except (TypeError, ValueError):
+                        delay = 1
+                    print(f"Telegram rate limited on {method}; retrying in {delay}s.")
+                    time.sleep(delay)
+                    continue
+                return body
+            except Exception as e:
+                print(f"Telegram API Error on {method}: {e}")
+                if attempt < 2:
+                    time.sleep(1)
+                    continue
+                return None
         return None
+
+    @staticmethod
+    def _strip_html(text):
+        return html.unescape(re.sub(r"<[^>]+>", "", text))
 
     @staticmethod
     def _split_text(text, limit=4000):
@@ -109,7 +146,19 @@ class TelegramBot:
 
             result = self._api_call("sendMessage", payload)
             if not (result and result.get("ok") and result.get("result")):
-                return None
+                # 마크업 오류(400)면 서식 제거 후 같은 파트를 한 번 더 시도합니다.
+                if parse_mode:
+                    plain = dict(payload)
+                    plain.pop("parse_mode", None)
+                    plain["text"] = self._strip_html(part)
+                    result = self._api_call("sendMessage", plain)
+                    if result and result.get("ok") and result.get("result"):
+                        last_message_id = result["result"].get("message_id")
+                        continue
+                if last_message_id is not None:
+                    print(f"Message partially delivered (chat: {chat_id}); "
+                          f"{len(parts) - index} part(s) lost.")
+                return last_message_id
             last_message_id = result["result"].get("message_id")
         return last_message_id
 
@@ -213,6 +262,7 @@ class TelegramBot:
         """
         self.is_running = False
         self._stop_event.set()
+        self._handler_pool.shutdown(wait=False)
         print("Stopping Telegram Bot Polling...")
 
     def _poll_loop(self):
@@ -229,17 +279,21 @@ class TelegramBot:
                     if not self.is_running:
                         break
                     self.offset = update["update_id"] + 1
-                    try:
-                        if "message" in update:
-                            self._handle_message(update["message"])
-                        if "callback_query" in update:
-                            self._handle_callback_query(update["callback_query"])
-                    except Exception as e:
-                        print(f"Error handling update {update['update_id']}: {e}")
+                    self._handler_pool.submit(self._handle_update, update)
             except Exception as e:
                 print(f"Error in Polling Loop: {e}")
                 self._stop_event.wait(5)
             self._stop_event.wait(0.5)
+
+    def _handle_update(self, update):
+        """Handle a single update in a worker thread."""
+        try:
+            if "message" in update:
+                self._handle_message(update["message"])
+            if "callback_query" in update:
+                self._handle_callback_query(update["callback_query"])
+        except Exception as e:
+            print(f"Error handling update {update['update_id']}: {e}")
 
     def _handle_message(self, message):
         """
@@ -650,79 +704,9 @@ class TelegramBot:
                                 reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
                 return
 
-            # Format prediction response
-            currency = html.escape(str(analysis["currency"]))
-            rec = analysis["recommendation"]
-            ticker_safe = html.escape(str(analysis["ticker"]))
-            stock_name = html.escape(str(stock_data.get("name", analysis["ticker"])))
-
-            # Color rating decoration
-            emoji = "⚪"
-            if "STRONG BUY" in rec:
-                emoji = "🟢🔥"
-            elif "BUY" in rec:
-                emoji = "🟢"
-            elif "STRONG SELL" in rec:
-                emoji = "🔴🔥"
-            elif "SELL" in rec:
-                emoji = "🔴"
-            else:
-                emoji = "🟡"
-
-            # 판단 근거 설명 추가
-            signals = analysis.get("signals", [])
-            score = analysis.get("score", 0)
-
-            # 점수 해석
-            score_interpretation = ""
-            if score >= 4.0:
-                score_interpretation = "매우 강한 매수 신호 (점수: +{:.1f})".format(score)
-            elif score >= 2.0:
-                score_interpretation = "강한 매수 신호 (점수: +{:.1f})".format(score)
-            elif score >= 0.5:
-                score_interpretation = "약한 매수 신호 (점수: +{:.1f})".format(score)
-            elif score <= -4.0:
-                score_interpretation = "매우 강한 매도 신호 (점수: {:.1f})".format(score)
-            elif score <= -2.0:
-                score_interpretation = "강한 매도 신호 (점수: {:.1f})".format(score)
-            elif score <= -0.5:
-                score_interpretation = "약한 매도 신호 (점수: {:.1f})".format(score)
-            else:
-                score_interpretation = "중립 (점수: {:.1f})".format(score)
-
-            # 현재가 대비 매수/매도 목표가 차이 계산
-            current_price = analysis['current_price']
-            buy_target = analysis['buy_target']
-            sell_target = analysis['sell_target']
-            buy_discount = ((current_price - buy_target) / current_price * 100) if current_price > 0 else 0
-            sell_premium = ((sell_target - current_price) / current_price * 100) if current_price > 0 else 0
-
-            report_text = (
-                f"<b>📊 [{stock_name}] ({ticker_safe}) 기술적 분석 & 예측 리포트</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
-                f"📢 추천 등급: <b>{emoji} {html.escape(rec)}</b>\n"
-                f"🎯 점수 기반 신뢰도 (확률 아님): <b>{analysis['confidence']}%</b>\n"
-                f"📊 종합 점수: <b>{html.escape(score_interpretation)}</b>\n\n"
-                f"🎯 <b>최적의 매수 목표가:</b>\n"
-                f"👉 <code>{buy_target:.2f} {currency}</code> 이하 추천\n"
-                f"<i>(현재가 대비 {buy_discount:.1f}% 하락 시 매수 기회)</i>\n"
-                f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n\n"
-                f"🎯 <b>최적의 매도 목표가:</b>\n"
-                f"👉 <code>{sell_target:.2f} {currency}</code> 이상 추천\n"
-                f"<i>(현재가 대비 {sell_premium:.1f}% 상승 시 매도 기회)</i>\n"
-                f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"<b>🔍 판단 근거 (8개 지표 중 상위 5개)</b>\n"
-            )
-
-            # 신호 설명 추가 (최대 5개)
-            if signals:
-                for i, signal in enumerate(signals[:5], 1):
-                    report_text += f"{i}. {html.escape(signal)}\n"
-            else:
-                report_text += "분석된 신호가 없습니다.\n"
-
+            # 리포트 포맷팅 (공통 메서드 활용)
+            report_text = self._format_prediction_report(
+                analysis, timeframe="daily", stock_name=stock_data.get("name"))
             self.send_message(chat_id, report_text, reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
 
     def _handle_predict_short(self, chat_id, arg, reply_to_message_id=None, message_thread_id=None):
@@ -757,7 +741,8 @@ class TelegramBot:
                 return
 
             # 리포트 포맷팅 (공통 메서드 활용)
-            report_text = self._format_prediction_report(analysis, uses_short_term=True)
+            report_text = self._format_prediction_report(
+                analysis, timeframe="short", stock_name=stock_data.get("name"))
             self.send_message(chat_id, report_text, reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
 
     def _handle_predict_weekly(self, chat_id, arg, reply_to_message_id=None, message_thread_id=None):
@@ -788,30 +773,31 @@ class TelegramBot:
                 return
 
             # 리포트 포맷팅 (공통 메서드 활용)
-            report_text = self._format_prediction_report(analysis, uses_short_term=False)
+            report_text = self._format_prediction_report(
+                analysis, timeframe="weekly", stock_name=stock_data.get("name"))
             self.send_message(chat_id, report_text, reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
 
-    def _format_prediction_report(self, analysis, uses_short_term=False):
+    def _format_prediction_report(self, analysis, timeframe="daily", stock_name=None):
         """
         분석 결과를 HTML 포맷의 리포트 문자열로 변환합니다.
-        uses_short_term: True면 단기(분봉), False면 장기(주봉) 헤더 표시
+        timeframe: 'daily' | 'short' | 'weekly' — 지표 라벨과 헤더 문구를 결정합니다.
         """
         currency = html.escape(str(analysis["currency"]))
         rec = analysis["recommendation"]
         ticker_safe = html.escape(str(analysis["ticker"]))
-        
-        # 캔들 정보 (timeframe)
-        candle_name = analysis.get("candle_name", "")
-        if not candle_name:
-            candle_name = "5분봉" if uses_short_term else "주봉"
-        elif uses_short_term and candle_name not in ("5분봉", "15분봉", "30분봉", "60분봉", "1시간봉"):
-            candle_name = "5분봉"
-        elif not uses_short_term and candle_name != "주봉":
-            candle_name = "주봉"
-        
-        # 분석 기준 시간 표시
-        timeframe_label = "단기(분봉)" if uses_short_term else "장기(주봉)"
-        
+
+        labels = PREDICTION_TIMEFRAMES.get(timeframe, PREDICTION_TIMEFRAMES["daily"])
+        candle_desc = labels["candle"]
+        if timeframe == "short":
+            # 실제 조회한 분봉 이름(5분봉/15분봉 등)을 우선 사용합니다.
+            candle_desc = analysis.get("candle_name") or labels["candle"]
+        period_desc = labels["period"]
+        sma_desc = labels["sma"]
+        bb_desc = labels["bb"]
+        rsi_desc = labels["rsi"]
+        sr_desc = labels["sr"]
+        subject = f"{html.escape(str(stock_name))} ({ticker_safe})" if stock_name else ticker_safe
+
         # Color rating decoration
         emoji = "⚪"
         if "STRONG BUY" in rec:
@@ -852,23 +838,8 @@ class TelegramBot:
         buy_discount = ((current_price - buy_target) / current_price * 100) if current_price > 0 else 0
         sell_premium = ((sell_target - current_price) / current_price * 100) if current_price > 0 else 0
         
-        # 봉 종류에 따른 설명
-        candle_desc = candle_name
-        if uses_short_term:
-            period_desc = "단기(수시간~1일)"
-            sma_desc = "20봉/50봉선"
-            bb_desc = "볼린저밴드(20봉)"
-            rsi_desc = "RSI(14봉)"
-            sr_desc = "지지/저항선(20봉)"
-        else:
-            period_desc = "장기(수주~3개월)"
-            sma_desc = "20주/50주선"
-            bb_desc = "볼린저밴드(20주)"
-            rsi_desc = "RSI(14주)"
-            sr_desc = "지지/저항선(20주)"
-        
         report_text = (
-            f"<b>📊 [{ticker_safe}] {candle_desc} 기술적 분석 리포트</b>\n"
+            f"<b>📊 [{subject}] {candle_desc} 기술적 분석 리포트</b>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
             f"🕯 <b>분석 기준:</b> {candle_desc} ({period_desc})\n"
             f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
@@ -1159,16 +1130,9 @@ class TelegramBot:
             # 모든 인덱스 데이터 가져오기
             data = market_indices.fetch_all_indices()
             
-            # 리포트 생성
+            # 리포트 생성 (극단 조건 경고는 format_indices_report 가 포함)
             report_text = market_indices.format_indices_report(data)
-            
-            # 극단 조건이 있으면 경고 추가
-            extreme_alerts = market_indices.check_extreme_conditions(data)
-            if extreme_alerts:
-                report_text += "\n\n<b>⚠️ 극단 조건 경고</b>\n"
-                for alert_type, message in extreme_alerts:
-                    report_text += f"• {message}\n"
-            
+
             # 결과 전송
             self.send_message(
                 chat_id, 

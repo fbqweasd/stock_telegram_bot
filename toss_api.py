@@ -8,6 +8,7 @@ import os
 import time
 import json
 import ssl
+import threading
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -18,6 +19,7 @@ import config  # noqa: F401
 API_BASE = "https://openapi.tossinvest.com"
 
 _token = {"access_token": None, "expires_at": 0, "fail_until": 0}
+_token_lock = threading.Lock()
 
 _HTTP_TIMEOUT = 10
 _MAX_RETRIES = 3
@@ -67,7 +69,7 @@ def to_toss_symbol(ticker):
     return s
 
 
-def _is_korean_ticker(ticker):
+def is_korean_ticker(ticker):
     """한국(KRX) 종목 여부 판별 (Yahoo 티커의 .KS/.KQ 또는 6자리 숫자)"""
     s = (ticker or "").strip().upper()
     if s.endswith(".KS") or s.endswith(".KQ"):
@@ -117,63 +119,67 @@ def _us_eastern_offset_hours(epoch):
     return -4 if dst_start <= dt < dst_end else -5
 
 
-def _market_local_date_str(epoch, ticker):
+def market_local_date_str(epoch, ticker):
     """epoch(UTC)을 해당 시장(한국 +9 / 미국 동부)의 현지 날짜 문자열로 변환"""
-    if _is_korean_ticker(ticker):
+    if is_korean_ticker(ticker):
         offset_hours = 9
     else:
         offset_hours = _us_eastern_offset_hours(epoch)
     return datetime.fromtimestamp(epoch + offset_hours * 3600, timezone.utc).strftime("%Y-%m-%d")
 
 
-def _get_access_token(force=False):
+def _get_access_token(force=False, stale_token=None):
     """
     OAuth2 Client Credentials 액세스 토큰을 얻습니다 (만료 전까지 캐싱).
+    force=True 는 'stale_token 이 아직 캐시에 있을 때만' 재발급합니다.
     발급 실패 시 None.
     """
-    now = time.time()
-    cached = _token["access_token"]
-    if cached and not force and _token["expires_at"] > now + 30:
-        return cached
-    # 직전 발급 실패 시 60초 동안 재시도하지 않음 (유효하지 않은 키로 인한 반복 요청 방지)
-    if not force and _token["fail_until"] > now:
-        return None
-    if not is_configured():
-        return None
+    with _token_lock:
+        now = time.time()
+        cached = _token["access_token"]
+        if force and cached and stale_token is not None and cached != stale_token:
+            return cached  # 다른 스레드가 이미 갱신함
+        if cached and not force and _token["expires_at"] > now + 30:
+            return cached
+        # 직전 발급 실패 시 60초 동안 재시도하지 않음 (유효하지 않은 키로 인한 반복 요청 방지)
+        if not force and _token["fail_until"] > now:
+            return None
+        if not is_configured():
+            return None
 
-    payload = urllib.parse.urlencode({
-        "grant_type": "client_credentials",
-        "client_id": os.environ.get("TOSS_CLIENT_ID", ""),
-        "client_secret": os.environ.get("TOSS_CLIENT_SECRET", ""),
-    }).encode("utf-8")
+        payload = urllib.parse.urlencode({
+            "grant_type": "client_credentials",
+            "client_id": os.environ.get("TOSS_CLIENT_ID", ""),
+            "client_secret": os.environ.get("TOSS_CLIENT_SECRET", ""),
+        }).encode("utf-8")
 
-    req = urllib.request.Request(API_BASE + "/oauth2/token", data=payload, method="POST")
-    req.add_header("Content-Type", "application/x-www-form-urlencoded")
-    req.add_header("Accept", "application/json")
+        req = urllib.request.Request(API_BASE + "/oauth2/token", data=payload, method="POST")
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+        req.add_header("Accept", "application/json")
 
-    try:
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, context=ctx, timeout=_HTTP_TIMEOUT) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except Exception as e:
-        print(f"[toss_api] 토큰 발급 실패: {e}")
-        _token["fail_until"] = time.time() + 60
-        return None
+        try:
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(req, context=ctx, timeout=_HTTP_TIMEOUT) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"[toss_api] 토큰 발급 실패: {e}")
+            _token["fail_until"] = time.time() + 60
+            return None
 
-    token = (body or {}).get("access_token")
-    if not token:
-        print("[toss_api] 토큰 발급 응답에 access_token 없음")
-        _token["fail_until"] = time.time() + 60
-        return None
+        token = (body or {}).get("access_token")
+        if not token:
+            print("[toss_api] 토큰 발급 응답에 access_token 없음")
+            _token["fail_until"] = time.time() + 60
+            return None
 
-    try:
-        expires_in = int((body or {}).get("expires_in", 3600))
-    except (TypeError, ValueError):
-        expires_in = 3600
+        try:
+            expires_in = int((body or {}).get("expires_in", 3600))
+        except (TypeError, ValueError):
+            expires_in = 3600
 
-    _token["access_token"] = token
-    _token["expires_at"] = time.time() + max(expires_in, 60)
-    return token
+        _token["access_token"] = token
+        _token["expires_at"] = time.time() + max(expires_in, 60)
+        return token
 
 
 def _api_get(path, params=None):
@@ -208,7 +214,7 @@ def _api_get(path, params=None):
         except urllib.error.HTTPError as e:
             if e.code == 401 and attempt == 0:
                 # 토큰 만료 가능성 → 재발급 후 1회 재시도
-                token = _get_access_token(force=True)
+                token = _get_access_token(force=True, stale_token=token)
                 if not token:
                     return None
                 continue
@@ -269,6 +275,7 @@ def fetch_current_prices(symbols):
                 "price": price,
                 "timestamp": item.get("timestamp"),
                 "currency": item.get("currency"),
+                "session": item.get("priceSession") or item.get("session"),
             }
     return result or None
 
@@ -389,8 +396,8 @@ def _compute_previous_close(cleaned, ticker):
     try:
         if cleaned["timestamps"]:
             last_epoch = cleaned["timestamps"][-1]
-            last_date = _market_local_date_str(last_epoch, ticker)
-            today = _market_local_date_str(time.time(), ticker)
+            last_date = market_local_date_str(last_epoch, ticker)
+            today = market_local_date_str(time.time(), ticker)
             if last_date == today and len(cleaned["closes"]) >= 2:
                 return cleaned["closes"][-2]
     except Exception:
@@ -425,7 +432,7 @@ def market_state(ticker):
     """
     now = time.time()
     try:
-        if _is_korean_ticker(ticker):
+        if is_korean_ticker(ticker):
             local = datetime.fromtimestamp(now + 9 * 3600, timezone.utc)
             t = local.hour * 60 + local.minute
             if local.weekday() >= 5:

@@ -16,14 +16,14 @@ import predictor
 
 RECOMMENDATIONS = ("STRONG BUY", "BUY", "HOLD", "SELL", "STRONG SELL")
 CONFIDENCE_BANDS = (("25-49", 25, 49), ("50-69", 50, 69), ("70-95", 70, 95))
-SERIES_KEYS = ("timestamps", "closes", "highs", "lows", "opens", "volumes")
+SERIES_KEYS = stock_api.SERIES_KEYS
 
 
 def _strip_today(daily, ticker):
     """Drop the current (possibly incomplete) market-local daily bar."""
-    today = toss_api._market_local_date_str(time.time(), ticker)
+    today = toss_api.market_local_date_str(time.time(), ticker)
     keep = [i for i, ts in enumerate(daily["timestamps"])
-            if toss_api._market_local_date_str(ts, ticker) != today]
+            if toss_api.market_local_date_str(ts, ticker) != today]
     return {key: [daily[key][i] for i in keep] for key in SERIES_KEYS}
 
 
@@ -117,7 +117,7 @@ def run_backtest(ticker, years=5, horizon=5, step=1, min_bars=120, data=None):
             continue
         evaluations.append({
             "index": t,
-            "date": toss_api._market_local_date_str(series["timestamps"][t], ticker),
+            "date": toss_api.market_local_date_str(series["timestamps"][t], ticker),
             "recommendation": analysis["recommendation"],
             "confidence": analysis["confidence"],
             "score": analysis["score"],

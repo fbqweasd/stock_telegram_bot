@@ -3,6 +3,15 @@ from indicators import (
     calculate_macd, calculate_volume_trend, calculate_sma, calculate_atr,
     detect_market_regime
 )
+import math
+
+STRONG_MARGIN = 2.0
+INVALID_DATA_ERROR = "Invalid or incomplete market data."
+
+
+def _valid_series(values):
+    return (isinstance(values, list) and bool(values)
+            and all(isinstance(v, (int, float)) and math.isfinite(v) for v in values))
 
 def predict_buy_sell_prices(stock_data):
     """
@@ -13,11 +22,18 @@ def predict_buy_sell_prices(stock_data):
     
     Returns: { recommendation, confidence, indicators, score, signals, ... }
     """
-    closes = stock_data["closes"]
-    highs = stock_data["highs"]
-    lows = stock_data["lows"]
-    volumes = stock_data.get("volumes", [0] * len(closes))
-    current_price = stock_data["current_price"]
+    closes = stock_data.get("closes")
+    highs = stock_data.get("highs")
+    lows = stock_data.get("lows")
+    current_price = stock_data.get("current_price")
+    if (not _valid_series(closes) or not _valid_series(highs) or not _valid_series(lows)
+            or len(closes) != len(highs) or len(closes) != len(lows)
+            or not isinstance(current_price, (int, float)) or not math.isfinite(current_price)
+            or current_price <= 0):
+        return {"current_price": current_price, "error": INVALID_DATA_ERROR}
+    raw_volumes = stock_data.get("volumes") or []
+    volumes = [v if isinstance(v, (int, float)) and math.isfinite(v) else 0
+               for v in (raw_volumes if len(raw_volumes) == len(closes) else [0] * len(closes))]
     
     # Calculate all indicators
     upper_bands, middle_bands, lower_bands = calculate_bollinger_bands(closes, period=20)
@@ -71,37 +87,39 @@ def predict_buy_sell_prices(stock_data):
     is_squeeze = bandwidth < 0.05
     squeeze_weight = 0.5
     score = 0.0
-    signals = []
+    scored_signals = []
+    def add_signal(text, direction=0):
+        scored_signals.append((text, direction))
     
     # 1. RSI Score (평균회귀 지표, 가중치 2.0 * meanrev_weight)
     rsi_weight = 2.0 * meanrev_weight
     if rsi <= 25:
         score += rsi_weight
-        signals.append("RSI 극단적 과매도 (강한 매수 신호)")
+        add_signal("RSI 극단적 과매도 (강한 매수 신호)", 1)
     elif rsi <= 30:
         score += rsi_weight * 0.75
-        signals.append("RSI 과매도 (매수 신호)")
+        add_signal("RSI 과매도 (매수 신호)", 1)
     elif rsi <= 40:
         score += rsi_weight * 0.25
-        signals.append("RSI 저평가 구간 (약한 매수 신호)")
+        add_signal("RSI 저평가 구간 (약한 매수 신호)", 1)
     elif rsi < 45:
         score += 0.0
-        signals.append("RSI 중립 (약한 저평가)")
+        add_signal("RSI 중립 (약한 저평가)")
     elif rsi <= 55:
         score += 0.0
-        signals.append("RSI 중립")
+        add_signal("RSI 중립")
     elif rsi < 60:
         score += 0.0
-        signals.append("RSI 중립 (약한 고평가)")
+        add_signal("RSI 중립 (약한 고평가)")
     elif rsi < 70:
         score -= rsi_weight * 0.25
-        signals.append("RSI 고평가 구간 (약한 매도 신호)")
+        add_signal("RSI 고평가 구간 (약한 매도 신호)", -1)
     elif rsi < 75:
         score -= rsi_weight * 0.75
-        signals.append("RSI 과매수 (매도 신호)")
+        add_signal("RSI 과매수 (매도 신호)", -1)
     else:
         score -= rsi_weight
-        signals.append("RSI 극단적 과매수 (강한 매도 신호)")
+        add_signal("RSI 극단적 과매수 (강한 매도 신호)", -1)
     
     # 스퀴즈 상태에서는 RSI 신호 강화 (수정 5)
     if is_squeeze:
@@ -114,43 +132,43 @@ def predict_buy_sell_prices(stock_data):
     macd_weight = 2.0 * trend_weight
     if hist_val > 0 and macd_val > 0:
         score += macd_weight * 0.75
-        signals.append("MACD 상승 추세 강화 (매수 신호)")
+        add_signal("MACD 상승 추세 강화 (매수 신호)", 1)
     elif hist_val > 0 and macd_val < 0:
         score += macd_weight * 0.5
-        signals.append("MACD 반등 시도 (약한 매수 신호)")
+        add_signal("MACD 반등 시도 (약한 매수 신호)", 1)
     elif hist_val < 0 and macd_val < 0:
         score -= macd_weight * 0.75
-        signals.append("MACD 하락 추세 강화 (매도 신호)")
+        add_signal("MACD 하락 추세 강화 (매도 신호)", -1)
     elif hist_val < 0 and macd_val > 0:
         score -= macd_weight * 0.5
-        signals.append("MACD 하락 반전 (약한 매도 신호)")
+        add_signal("MACD 하락 반전 (약한 매도 신호)", -1)
     else:
         score += 0.0
-        signals.append("MACD 중립")
+        add_signal("MACD 중립")
     
     # 3. Bollinger Band Position Score (평균회귀 지표, 가중치 1.5 * meanrev_weight)
     bb_weight = 1.5 * meanrev_weight
     if bb_position <= 0.05:
         score += bb_weight
-        signals.append("볼린저 하단 하회")
+        add_signal("볼린저 하단 하회", 1)
     elif bb_position <= 0.2:
         score += bb_weight * 0.67
-        signals.append("볼린저 하단 근접")
+        add_signal("볼린저 하단 근접", 1)
     elif bb_position <= 0.35:
         score += bb_weight * 0.33
-        signals.append("볼린저 하단 부근")
+        add_signal("볼린저 하단 부근", 1)
     elif 0.4 <= bb_position <= 0.6:
         score += 0.0
-        signals.append("볼린저 중앙")
+        add_signal("볼린저 중앙")
     elif bb_position >= 0.95:
         score -= bb_weight
-        signals.append("볼린저 상단 상회")
+        add_signal("볼린저 상단 상회", -1)
     elif bb_position >= 0.8:
         score -= bb_weight * 0.67
-        signals.append("볼린저 상단 근접")
+        add_signal("볼린저 상단 근접", -1)
     elif bb_position >= 0.65:
         score -= bb_weight * 0.33
-        signals.append("볼린저 상단 부근")
+        add_signal("볼린저 상단 부근", -1)
     
     # 4. SMA 20 vs 50 Golden/Dead Cross (추세 지표, 가중치 1.5 * trend_weight)
     sma_weight = 1.5 * trend_weight
@@ -168,17 +186,17 @@ def predict_buy_sell_prices(stock_data):
             # 실제 골든크로스: 이전 SMA20 <= 이전 SMA50, 현재 SMA20 > 현재 SMA50
             if prev_sma20 <= prev_sma50 and sma20_val > sma50_val:
                 score += sma_weight
-                signals.append("골든크로스 발생! (SMA20이 SMA50 상향 돌파)")
+                add_signal("골든크로스 발생! (SMA20이 SMA50 상향 돌파)", 1)
             # 실제 데드크로스: 이전 SMA20 >= 이전 SMA50, 현재 SMA20 < 현재 SMA50
             elif prev_sma20 >= prev_sma50 and sma20_val < sma50_val:
                 score -= sma_weight
-                signals.append("데드크로스 발생! (SMA20이 SMA50 하향 돌파)")
+                add_signal("데드크로스 발생! (SMA20이 SMA50 하향 돌파)", -1)
             elif sma20_val > sma50_val:
                 score += sma_weight * 0.5
-                signals.append("SMA20이 SMA50 위 (단기 우상향 추세)")
+                add_signal("SMA20이 SMA50 위 (단기 우상향 추세)", 1)
             elif sma20_val < sma50_val:
                 score -= sma_weight * 0.5
-                signals.append("SMA20이 SMA50 아래 (단기 우하향 추세)")
+                add_signal("SMA20이 SMA50 아래 (단기 우하향 추세)", -1)
             else:
                 score += 0.0
     
@@ -190,20 +208,20 @@ def predict_buy_sell_prices(stock_data):
         # 거래량 급증: 추세 전환 확인용
         if hist_val > 0 and macd_val > 0:
             score += volume_weight
-            signals.append("거래량 급증 + MACD 상승 (매수세 확인)")
+            add_signal("거래량 급증 + MACD 상승 (매수세 확인)", 1)
         elif hist_val < 0 and macd_val < 0:
             score -= volume_weight
-            signals.append("거래량 급증 + MACD 하락 (매도세 확인)")
+            add_signal("거래량 급증 + MACD 하락 (매도세 확인)", -1)
         else:
             score += 0.0
-            signals.append("거래량 급증 (방향성 확인 필요)")
+            add_signal("거래량 급증 (방향성 확인 필요)")
     elif volume_ratio > 1.2:
         if hist_val > 0 and macd_val > 0:
             score += volume_weight * 0.5
-            signals.append("거래량 증가 + MACD 상승 (매수세 동반)")
+            add_signal("거래량 증가 + MACD 상승 (매수세 동반)", 1)
         elif hist_val < 0 and macd_val < 0:
             score -= volume_weight * 0.5
-            signals.append("거래량 증가 + MACD 하락 (매도세 동반)")
+            add_signal("거래량 증가 + MACD 하락 (매도세 동반)", -1)
     
     # 6. Support/Resistance Proximity (가중치 1.0)
     sr_weight = 1.0
@@ -213,10 +231,10 @@ def predict_buy_sell_prices(stock_data):
         
         if dist_to_support < 1.5 and support <= current_price:
             score += sr_weight
-            signals.append("지지선 근접 (반등 가능)")
+            add_signal("지지선 근접 (반등 가능)", 1)
         elif dist_to_resistance < 1.5 and resistance >= current_price:
             score -= sr_weight
-            signals.append("저항선 근접 (조정 가능)")
+            add_signal("저항선 근접 (조정 가능)", -1)
     
     # ============================================================
     # FINAL RECOMMENDATION
@@ -231,23 +249,22 @@ def predict_buy_sell_prices(stock_data):
     # 수정 2: 추세장에서 매도/매수 임계값 조정
     # 상승 추세장에서는 매도 임계값을 더 엄격하게 (잘못된 매도 신호 감소)
     # 하락 추세장에서는 매도 임계값을 더 민감하게 (빠른 매도 감지)
-    if market_regime == "TRENDING_UP":
-        sell_threshold = -2.5   # 상승 추세에서는 더 엄격한 매도 기준
-        buy_threshold = 1.0     # 상승 추세에서는 더 민감한 매수 기준
-    elif market_regime == "TRENDING_DOWN":
-        sell_threshold = -1.0   # 하락 추세에서는 더 민감한 매도 기준
-        buy_threshold = 2.5     # 하락 추세에서는 더 엄격한 매수 기준
-    else:  # RANGING
-        sell_threshold = -1.5
-        buy_threshold = 1.5
-    
-    if score >= 3.5:
+    buy_threshold, sell_threshold = {
+        "TRENDING_UP": (1.0, -2.5),
+        "TRENDING_DOWN": (2.5, -1.0),
+    }.get(market_regime, (1.5, -1.5))
+    strong_buy_threshold = buy_threshold + STRONG_MARGIN
+    strong_sell_threshold = sell_threshold - STRONG_MARGIN
+    trend_up = sma20_val is not None and sma50_val is not None and sma20_val > sma50_val
+    trend_down = sma20_val is not None and sma50_val is not None and sma20_val < sma50_val
+
+    if score >= strong_buy_threshold and not trend_down:
         recommendation = "STRONG BUY"
         confidence = min(95, 70 + int(abs(score) * 2.5))
     elif score >= buy_threshold:
         recommendation = "BUY"
         confidence = min(90, 55 + int(abs(score) * 5))
-    elif score <= -3.5:
+    elif score <= strong_sell_threshold and not trend_up:
         recommendation = "STRONG SELL"
         confidence = min(95, 70 + int(abs(score) * 2.5))
     elif score <= sell_threshold:
@@ -265,8 +282,9 @@ def predict_buy_sell_prices(stock_data):
     
     # 수정 3: 신뢰도 계산 개선 - 지표 일치도 반영
     # 모든 지표가 같은 방향이면 신뢰도 +10, 충돌이 있으면 -10
-    positive_signals = sum(1 for s in signals if "매수" in s or "상승" in s or "골든" in s or "반등" in s or "지지" in s)
-    negative_signals = sum(1 for s in signals if "매도" in s or "하락" in s or "데드" in s or "저항" in s)
+    signals = [text for text, _ in scored_signals]
+    positive_signals = sum(1 for _, direction in scored_signals if direction > 0)
+    negative_signals = sum(1 for _, direction in scored_signals if direction < 0)
     
     if recommendation in ("STRONG BUY", "BUY"):
         if positive_signals >= 3 and negative_signals == 0:

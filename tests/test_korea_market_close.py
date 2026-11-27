@@ -293,7 +293,7 @@ class CloseScheduleTests(unittest.TestCase):
         self.scheduler._check_korea_market_close_alert()
         self.bot.send_message.assert_not_called()
         self.assertIsNone(self.scheduler.last_korea_market_close_alert_date)
-        self.clock.return_value += timedelta(seconds=10)
+        self.clock.return_value += timedelta(seconds=300)
         self.scheduler._check_korea_market_close_alert()
         self.bot.send_message.assert_called_once()
 

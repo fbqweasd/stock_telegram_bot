@@ -86,6 +86,126 @@ def is_us_trading_day(now_et=None):
     return now_et.date() not in _holiday_set("US", now_et.year)
 
 
+def is_us_early_close_day(day):
+    """미국 증시 조기 폐장일(미 동부 13:00 마감) 여부를 판별합니다."""
+    if isinstance(day, datetime):
+        day = day.date()
+    if day.weekday() >= 5 or day in _holiday_set("US", day.year):
+        return False
+    year = day.year
+    black_friday = (_nth_weekday(year, 11, 3, 4) + timedelta(days=1)).date()
+    christmas_eve = datetime(year, 12, 24).date()
+    candidates = {black_friday, christmas_eve}
+    july_4 = datetime(year, 7, 4).date()
+    if july_4.weekday() in (1, 2, 3, 4):
+        candidates.add(datetime(year, 7, 3).date())
+    return day in candidates
+
+
+def _us_et_naive_to_epoch(dt_et):
+    """미국 동부 naive datetime을 DST를 반영한 UTC epoch 초로 변환합니다."""
+    from datetime import timezone
+
+    for offset_hours in (4, 5):
+        utc_dt = dt_et + timedelta(hours=offset_hours)
+        expected = 4 if _is_us_dst(utc_dt) else 5
+        if expected == offset_hours:
+            return int(utc_dt.replace(tzinfo=timezone.utc).timestamp())
+    return int((dt_et + timedelta(hours=5)).replace(tzinfo=timezone.utc).timestamp())
+
+
+def get_us_market_session(now_et=None):
+    """
+    미국 동부 시각 기준 현재 거래 세션(DAY/PRE/REGULAR/POST/CLOSED)과
+    소속 거래일(session_date), 세션 UTC 시각 범위를 반환합니다.
+
+    - DAY (데이장/주간거래, Blue Ocean): 거래일 전날 20:00 ET ~ 거래일 04:00 ET
+    - PRE (프리마켓): 거래일 04:00 ~ 09:30 ET
+    - REGULAR (정규장): 거래일 09:30 ~ 16:00 ET (조기폐장일 13:00 ET)
+    - POST (애프터마켓): 정규장 마감 ~ 20:00 ET
+    """
+    if now_et is None:
+        now_et = get_us_eastern_now()
+
+    today_dt = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow_dt = today_dt + timedelta(days=1)
+    yesterday_dt = today_dt - timedelta(days=1)
+    minutes = now_et.hour * 60 + now_et.minute
+
+    if minutes >= 20 * 60:
+        if is_us_trading_day(tomorrow_dt):
+            return {
+                "session": "DAY",
+                "session_date": tomorrow_dt.strftime("%Y-%m-%d"),
+                "active": True,
+                "regular_end_hour": 13 if is_us_early_close_day(tomorrow_dt) else 16,
+                "window_start": _us_et_naive_to_epoch(today_dt.replace(hour=20)),
+                "window_end": _us_et_naive_to_epoch(tomorrow_dt.replace(hour=4)),
+            }
+        return {
+            "session": "CLOSED",
+            "session_date": today_dt.strftime("%Y-%m-%d"),
+            "active": False,
+            "regular_end_hour": 16,
+            "window_start": None,
+            "window_end": None,
+        }
+
+    if not is_us_trading_day(today_dt):
+        return {
+            "session": "CLOSED",
+            "session_date": today_dt.strftime("%Y-%m-%d"),
+            "active": False,
+            "regular_end_hour": 16,
+            "window_start": None,
+            "window_end": None,
+        }
+
+    reg_end_hour = 13 if is_us_early_close_day(today_dt) else 16
+    session_date = today_dt.strftime("%Y-%m-%d")
+
+    if minutes < 4 * 60:
+        return {
+            "session": "DAY",
+            "session_date": session_date,
+            "active": True,
+            "regular_end_hour": reg_end_hour,
+            "window_start": _us_et_naive_to_epoch(yesterday_dt.replace(hour=20)),
+            "window_end": _us_et_naive_to_epoch(today_dt.replace(hour=4)),
+        }
+    if minutes < 9 * 60 + 30:
+        return {
+            "session": "PRE",
+            "session_date": session_date,
+            "active": True,
+            "regular_end_hour": reg_end_hour,
+            "window_start": _us_et_naive_to_epoch(today_dt.replace(hour=4)),
+            "window_end": _us_et_naive_to_epoch(today_dt.replace(hour=9, minute=30)),
+        }
+    if minutes < reg_end_hour * 60:
+        return {
+            "session": "REGULAR",
+            "session_date": session_date,
+            "active": True,
+            "regular_end_hour": reg_end_hour,
+            "window_start": _us_et_naive_to_epoch(today_dt.replace(hour=9, minute=30)),
+            "window_end": _us_et_naive_to_epoch(today_dt.replace(hour=reg_end_hour)),
+        }
+    return {
+        "session": "POST",
+        "session_date": session_date,
+        "active": True,
+        "regular_end_hour": reg_end_hour,
+        "window_start": _us_et_naive_to_epoch(today_dt.replace(hour=reg_end_hour)),
+        "window_end": _us_et_naive_to_epoch(today_dt.replace(hour=20)),
+    }
+
+
+def is_us_price_alert_active(now_et=None):
+    """미국 주식 가격 변동 감시 대상 시간(데이장·프리·정규·애프터)인지 확인합니다."""
+    return get_us_market_session(now_et)["active"]
+
+
 
 # ============================================================
 # 한국 시장 (KRX) 관련 함수

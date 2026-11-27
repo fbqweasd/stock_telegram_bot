@@ -136,7 +136,7 @@ _process_ticker_alerts()
 | 지수 신고가 | S&P500·NASDAQ·DOW·KOSPI·KOSDAQ 역대/52주 최고치 돌파 (1일 1회) |
 | 미국장 마감 요약 | 미국 동부 16:00~17:59 (거래일만) |
 | 한국장 마감 요약 | 한국 15:30부터 독립 스케줄러로 국내 종가 확인 즉시 전송 (거래일만, 미확인 시 조회 완료 10초 후 재시도, 네이버 우선/Yahoo 보조) |
-| 주간 리포트 | 매주 월요일 08:00~09:59 (지난주 요약, 1주 1회) |
+| 주간 리포트 | 매주 월요일 08:00 ~ 화요일 자정 (지난주 요약, 채팅방당 1주 1회, 미전송 시 1분 간격 재시도) |
 
 ### 5.3 명령어 메뉴
 | 명령어 | 별칭 | 기능 |
@@ -147,10 +147,15 @@ _process_ticker_alerts()
 | 변수 | 기본값 | 설명 |
 |------|--------|------|
 | `TELEGRAM_BOT_TOKEN` | (필수) | 봇 토큰, 없으면 시작 거부 |
-| `CHECK_INTERVAL` | 3600 | 구독 종목 스캔 주기(초), 기본 1시간 |
+| `CHECK_INTERVAL` | 3600 | 구독 종목 스캔 주기(초), 최소 60 |
+| `PRICE_CHECK_INTERVAL` | 60 | 가격 변동 알림 주기(초), 최소 10 |
+| `MARKET_GUARD_INTERVAL` | 30 | 시장 안전장치 감시 주기(초), 최소 10 |
 | `DB_PATH` | data/stock_bot.db | SQLite 경로 (부모 디렉터리 자동 생성) |
+| `ALLOW_INSECURE_TLS` | (비활성) | `1`이면 아웃바운드 HTTPS 인증서 검증 생략 (기본 검증 활성) |
+| `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | (선택) | 토스증권 Open API 키 |
 
 > `.env` 파서는 외부 `python-dotenv` 없이 커스텀 구현 (주석/`#`, `'`/`"` 제거, `=` 분리).
+> 이미 설정된 프로세스 환경변수를 덮어쓰지 않는다(`setdefault`). 정수형 변수에 정수가 아닌 값이나 최소값 미만이 들어오면 import 시점에 명확한 메시지와 함께 종료한다.
 
 ---
 
@@ -246,7 +251,12 @@ telegram_bot.send_message(chat_id, ...)   # chat_topics 토픽 설정 반영
 | `high_breakout_alerts` | (chat_id, ticker, alert_type, alert_date) | 역대/52주 신고가 알림 (1일 1회) |
 | `weekly_report_sends` | (chat_id, week_start) | 주간 리포트 1주 1회 전송 기록 |
 | `chat_topics` | (chat_id) | 단체방 알림 토픽(message_thread_id) 저장 |
-| `chat_alert_settings` | (chat_id) | 자동 알림 on/off (기본 1=ON) |
+| `chat_alert_settings` | (chat_id) | `alert_level`(OFF/MARKET/IMPORTANT/ALL) = 사용자가 고른 수신 수준, `alerts_enabled` = 마스터 스위치. `alerts_enabled=0`이면 레벨과 무관하게 OFF |
 | `recommendation_alerts` | (chat_id, ticker, alert_date, alert_type) | STRONG BUY/SELL 권장 알림 (일일 최대 3회) |
 
 > ⚠️ `daily_price_alerts`는 구버전 PK 구조 → 새 PK 구조로 **자동 마이그레이션 코드** 포함.
+
+### 3.1 연결 정책
+- `PRAGMA journal_mode=WAL`(파일 최초 1회), `busy_timeout=30000`, `synchronous=NORMAL`. WAL을 쓸 수 없는 파일시스템에서는 rollback journal로 계속 동작한다.
+- 알림 레벨은 채팅별 1회가 아니라 `get_alert_levels(chat_ids)`로 **한 번에 조회**해 판정한다.
+- 180일이 지난 알림 전송 기록은 `prune_history()`가 하루 1회 삭제한다(`last_signals`/`last_prices`는 현재 상태값이라 유지).

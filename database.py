@@ -2,11 +2,22 @@ import sqlite3
 from contextlib import contextmanager
 from config import DB_PATH
 
+_wal_enabled = False
+
 @contextmanager
 def get_connection():
     """Commit or roll back each operation, then always close its connection."""
-    conn = sqlite3.connect(DB_PATH)
+    global _wal_enabled
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     try:
+        if not _wal_enabled:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                _wal_enabled = True
+            except sqlite3.DatabaseError:
+                pass
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         with conn:
             yield conn
     finally:
@@ -193,6 +204,9 @@ def init_db():
                 PRIMARY KEY (chat_id, ticker, alert_date, alert_type)
             )
         """)
+
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_subscriptions_ticker ON subscriptions(ticker)")
+        cursor.execute("UPDATE chat_alert_settings SET alerts_enabled = 0 WHERE alert_level = 'OFF'")
         conn.commit()
 
 def add_subscription(chat_id, ticker):
@@ -562,8 +576,9 @@ def set_chat_alert_level(chat_id, level):
 
 def get_chat_alert_level(chat_id):
     """
-    Returns the alert receiving level for a chat.
+    Returns the effective alert receiving level for a chat.
     Defaults to 'ALL' if no setting exists (기존 동작과 호환).
+    alerts_enabled=0 은 마스터 스위치이므로 선택한 레벨과 무관하게 'OFF'.
     """
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -571,13 +586,26 @@ def get_chat_alert_level(chat_id):
             SELECT alert_level, alerts_enabled FROM chat_alert_settings WHERE chat_id = ?
         """, (chat_id,))
         row = cursor.fetchone()
-        if row is None:
-            return "ALL"
-        alert_level, alerts_enabled = row[0], row[1]
-        if alert_level in ALERT_LEVELS:
-            return alert_level
-        # 레거시 행(alert_level 이 비어있는 경우): alerts_enabled 값으로 판단
-        return "ALL" if alerts_enabled else "OFF"
+    if row is None:
+        return "ALL"
+    alert_level, alerts_enabled = row[0], row[1]
+    if not alerts_enabled:
+        return "OFF"
+    if alert_level in ALERT_LEVELS:
+        return alert_level
+    # 레거시 행(alert_level 이 비어있는 경우): alerts_enabled 값으로 판단
+    return "ALL"
+
+
+def level_allows(level, is_market_wide=False, is_important=False):
+    """Pure helper: does an effective alert level allow this kind of alert?"""
+    if level == "OFF":
+        return False
+    if level == "MARKET":
+        return is_market_wide
+    if level == "IMPORTANT":
+        return is_market_wide or is_important
+    return True  # 'ALL'
 
 
 def should_send_alert(chat_id, is_market_wide=False, is_important=False):
@@ -589,28 +617,51 @@ def should_send_alert(chat_id, is_market_wide=False, is_important=False):
     - is_important:   STRONG BUY/SELL 권장, 급등락 변동, 역대/52주 최고가
                       돌파 같은 개별 종목의 중요 알림인지 여부
     """
-    level = get_chat_alert_level(chat_id)
-    if level == "OFF":
-        return False
-    if level == "MARKET":
-        return is_market_wide
-    if level == "IMPORTANT":
-        return is_market_wide or is_important
-    return True  # 'ALL'
+    return level_allows(get_chat_alert_level(chat_id), is_market_wide, is_important)
+
+
+def get_alert_levels(chat_ids):
+    """{chat_id: effective level}. 행이 없으면 'ALL'."""
+    ids = sorted({int(chat_id) for chat_id in chat_ids})
+    if not ids:
+        return {}
+    levels = {chat_id: "ALL" for chat_id in ids}
+    placeholders = ",".join("?" * len(ids))
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"SELECT chat_id, alert_level, alerts_enabled FROM chat_alert_settings "
+            f"WHERE chat_id IN ({placeholders})", ids).fetchall()
+    for chat_id, alert_level, alerts_enabled in rows:
+        if not alerts_enabled:
+            levels[chat_id] = "OFF"
+        elif alert_level in ALERT_LEVELS:
+            levels[chat_id] = alert_level
+    return levels
 
 
 def set_chat_alerts_enabled(chat_id, enabled):
     """
-    Enables or disables automatic alerts for a chat. (하위 호환용)
-    enabled=False → 'OFF', enabled=True → 기존에 OFF 였다면 'ALL'로 복구.
+    Enables or disables automatic alerts for a chat without discarding the
+    alert level the user picked. (마스터 스위치)
+    enabled=False → OFF, enabled=True → 이전 레벨 복구(OFF 였다면 'ALL').
     Returns True when the setting is stored successfully.
     """
-    current = get_chat_alert_level(chat_id)
-    if enabled and current == "OFF":
-        return set_chat_alert_level(chat_id, "ALL")
-    if not enabled:
-        return set_chat_alert_level(chat_id, "OFF")
-    # 이미 켜져 있으면 현재 레벨 유지
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT alert_level FROM chat_alert_settings WHERE chat_id = ?",
+            (chat_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO chat_alert_settings (chat_id, alerts_enabled, alert_level) VALUES (?, ?, ?)",
+                (chat_id, 1 if enabled else 0, "ALL"))
+        elif enabled and row[0] == "OFF":
+            conn.execute(
+                "UPDATE chat_alert_settings SET alerts_enabled = 1, alert_level = 'ALL' WHERE chat_id = ?",
+                (chat_id,))
+        else:
+            conn.execute(
+                "UPDATE chat_alert_settings SET alerts_enabled = ? WHERE chat_id = ?",
+                (1 if enabled else 0, chat_id))
     return True
 
 
@@ -619,7 +670,13 @@ def get_chat_alerts_enabled(chat_id):
     Returns whether automatic alerts are enabled for a chat.
     Defaults to True if no setting exists.
     """
-    return get_chat_alert_level(chat_id) != "OFF"
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT alerts_enabled FROM chat_alert_settings WHERE chat_id = ?",
+            (chat_id,)).fetchone()
+    if row is None:
+        return True
+    return bool(row[0])
 
 
 # ================================================================
@@ -692,3 +749,31 @@ def record_recommendation_alert(chat_id, ticker, alert_date, alert_type, price):
         """, (chat_id, ticker, alert_date, alert_type, price))
         conn.commit()
         return cursor.rowcount > 0
+
+
+# ================================================================
+# 보존 정책: 알림 전송 기록은 HISTORY_RETENTION_DAYS 일 이후 삭제한다.
+# last_signals / last_prices 는 '현재 상태' 값이므로 유지한다.
+# ================================================================
+
+HISTORY_RETENTION_DAYS = 180
+
+
+def prune_history(days=HISTORY_RETENTION_DAYS):
+    """알림 전송 기록만 정리한다. last_signals/last_prices 는 상태값이므로 유지."""
+    from datetime import datetime, timedelta, timezone
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    targets = (
+        ("daily_price_alerts", "alert_date"),
+        ("daily_signal_alerts", "alert_date"),
+        ("high_breakout_alerts", "alert_date"),
+        ("market_summary_sends", "alert_date"),
+        ("recommendation_alerts", "alert_date"),
+        ("weekly_report_sends", "week_start"),
+        ("weekly_event_sends", "week_start"),
+    )
+    with get_connection() as conn:
+        for table, column in targets:
+            conn.execute(f"DELETE FROM {table} WHERE {column} < ?", (cutoff,))
+        conn.execute("DELETE FROM market_event_sends WHERE sent_at < ?", (cutoff,))
+    return cutoff

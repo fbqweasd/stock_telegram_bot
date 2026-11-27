@@ -10,13 +10,13 @@ Market indices data collection module.
 import urllib.request
 import urllib.parse
 import json
-import ssl
 import time
 import threading
 import math
 from datetime import datetime, timedelta, timezone
 import market_calendar
 import market_events
+import net
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # 요청 기본값 (실패 시에도 빠르게 포기하도록 타임아웃/재시도를 짧게 유지)
@@ -40,9 +40,7 @@ def _make_request(url, headers=None, retries=_REQUEST_RETRIES, delay=_REQUEST_DE
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
         }
     
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx = net.build_ssl_context()
     
     for attempt in range(retries):
         try:

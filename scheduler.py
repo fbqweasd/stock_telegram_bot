@@ -16,6 +16,11 @@ import weekly_report
 import market_events
 import market_safeguards
 
+KOREA_CLOSE_RETRY_SECONDS = 300
+MAX_KOREA_CLOSE_ATTEMPTS = 8
+WEEKLY_REPORT_LAST_WEEKDAY = 1  # 월요일, 화요일까지 보정 전송
+WEEKLY_REPORT_START_HOUR = 8
+
 class AlertScheduler:
     def __init__(self, bot_instance):
         self.bot = bot_instance
@@ -28,6 +33,11 @@ class AlertScheduler:
         self.safeguard_monitor = market_safeguards.MarketGuardMonitor()
         self._stop_event = threading.Event()
         self.last_korea_market_close_alert_date = None
+        self._korea_close_attempt_date = None
+        self._korea_close_attempts = 0
+        self._korea_close_last_attempt = None
+        self._last_prune_date = None
+        self.weekly_report_thread = None
 
     def start(self):
         """Start the background alert scheduler thread."""
@@ -50,6 +60,9 @@ class AlertScheduler:
         self.market_guard_thread = threading.Thread(
             target=self._run_market_guard_loop, daemon=True, name="market-safeguards")
         self.market_guard_thread.start()
+        self.weekly_report_thread = threading.Thread(
+            target=self._run_weekly_report_loop, daemon=True, name="weekly-report")
+        self.weekly_report_thread.start()
         self.scheduler_thread.start()
         print("Alert Scheduler Thread Started.")
 
@@ -66,7 +79,7 @@ class AlertScheduler:
         
         while self.is_running:
             try:
-                self._check_weekly_report()
+                self._maybe_prune_history()
                 self._check_us_market_close_alert()
                 self._check_extreme_market_conditions()
                 self._check_index_high_breakouts()
@@ -90,14 +103,17 @@ class AlertScheduler:
             self._stop_event.wait(max(1, PRICE_CHECK_INTERVAL - (time.monotonic() - started)))
 
     def _check_price_alerts(self):
-        tickers = [ticker for ticker in database.get_unique_tickers()
-                   if self._is_ticker_trading_day(ticker)
-                   and any(database.should_send_alert(chat, is_important=True)
-                           for chat in database.get_subscribers_for_ticker(ticker))]
-        if not tickers:
+        candidates = {}
+        for ticker in database.get_unique_tickers():
+            if not self._is_ticker_price_alert_active(ticker):
+                continue
+            subscribers = database.get_subscribers_for_ticker(ticker)
+            if self._allowed_chats(subscribers, is_important=True):
+                candidates[ticker] = subscribers
+        if not candidates:
             return
-        with ThreadPoolExecutor(max_workers=min(4, len(tickers))) as pool:
-            futures = {pool.submit(stock_api.fetch_price_alert_snapshot, t): t for t in tickers}
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+            futures = {pool.submit(stock_api.fetch_price_alert_snapshot, t): t for t in candidates}
             for future in as_completed(futures):
                 if self._stop_event.is_set():
                     return
@@ -106,7 +122,7 @@ class AlertScheduler:
                     data = future.result()
                     if data:
                         self._check_price_change_alerts(ticker, data["current_price"],
-                            data["currency"], database.get_subscribers_for_ticker(ticker), data)
+                            data["currency"], candidates[ticker], data)
                 except Exception as exc:
                     print(f"Error fetching price alerts for {ticker}: {exc}")
 
@@ -156,10 +172,8 @@ class AlertScheduler:
         subscriptions = database.get_all_subscriptions()
         if not subscriptions:
             return
-        recipients = sorted({
-            chat_id for chat_id, _ in subscriptions
-            if database.should_send_alert(chat_id, is_market_wide=True)
-        })
+        recipients = self._allowed_chats(
+            {chat_id for chat_id, _ in subscriptions}, is_market_wide=True)
         if not recipients:
             return
 
@@ -207,10 +221,9 @@ class AlertScheduler:
         if now.weekday() != 0 or now.hour < 8:
             return
         week_start = now.date().isoformat()
-        recipients = [chat_id for chat_id in sorted({
-            chat_id for chat_id, _ in database.get_all_subscriptions()
-        }) if database.should_send_alert(chat_id, is_market_wide=True)
-            and not database.has_sent_weekly_events(chat_id, week_start)]
+        recipients = [chat_id for chat_id in self._allowed_chats(
+            {chat_id for chat_id, _ in database.get_all_subscriptions()}, is_market_wide=True)
+            if not database.has_sent_weekly_events(chat_id, week_start)]
         if not recipients:
             return
         report = market_events.format_weekly_events(market_events.fetch_weekly_events(now))
@@ -220,6 +233,15 @@ class AlertScheduler:
                     database.record_weekly_events_send(chat_id, week_start)
             except Exception as exc:
                 print(f"Error sending weekly events to {chat_id}: {exc}")
+
+    def _allowed_chats(self, chat_ids, is_market_wide=False, is_important=False):
+        """Filter chat ids by their alert level with a single DB round-trip."""
+        chat_ids = list(dict.fromkeys(chat_ids))
+        levels = database.get_alert_levels(chat_ids)
+        return [chat_id for chat_id in chat_ids
+                if database.level_allows(levels.get(chat_id, "ALL"),
+                                         is_market_wide=is_market_wide,
+                                         is_important=is_important)]
 
     def _send_alert_with_topic(self, chat_id, text):
         """
@@ -236,24 +258,37 @@ class AlertScheduler:
                 print(f"Alert delivery failed (chat: {chat_id})")
         return sent
 
-    def _check_weekly_report(self):
-        """Send weekly market summary on Monday mornings (KST 08:00-09:59)."""
-        now_kst = market_calendar.get_korea_now()
-        weekday = now_kst.weekday()  # 0=Monday
-        hour = now_kst.hour
+    def _run_weekly_report_loop(self):
+        """월요일 08:00 이후부터 화요일까지, 전송 기록이 없으면 재시도한다."""
+        while not self._stop_event.is_set():
+            try:
+                self._check_weekly_report()
+            except Exception as exc:
+                print(f"Error in weekly report scheduler: {exc}")
+            self._stop_event.wait(60)
 
-        # 매주 월요일 아침 08:00~09:59에만 전송
-        if weekday != 0:  # 월요일이 아니면 스킵
+    def _maybe_prune_history(self):
+        today = market_calendar.get_korea_now().strftime("%Y-%m-%d")
+        if self._last_prune_date == today:
             return
-        if hour < 8 or hour > 9:
+        self._last_prune_date = today
+        deleted_before = database.prune_history()
+        print(f"🧹 Alert history pruned (older than {deleted_before}).")
+
+    def _check_weekly_report(self):
+        """월요일 08:00부터 화요일까지, 아직 전송하지 않은 채팅에 리포트를 보낸다."""
+        now_kst = market_calendar.get_korea_now()
+        monday = now_kst.date() - timedelta(days=now_kst.weekday())
+        if now_kst.weekday() > WEEKLY_REPORT_LAST_WEEKDAY:
+            return
+        if now_kst.weekday() == 0 and now_kst.hour < WEEKLY_REPORT_START_HOUR:
             return
 
         # 리포트는 지난주 월요일을 키로 저장합니다. 조회 전에 수신자를 확인합니다.
-        week_start = (now_kst.date() - timedelta(days=7)).isoformat()
-        recipients = [chat_id for chat_id in sorted({
-            chat_id for chat_id, _ in database.get_all_subscriptions()
-        }) if database.should_send_alert(chat_id, is_market_wide=True)
-            and not database.has_sent_weekly_report(chat_id, week_start)]
+        week_start = (monday - timedelta(days=7)).isoformat()
+        recipients = [chat_id for chat_id in self._allowed_chats(
+            {chat_id for chat_id, _ in database.get_all_subscriptions()}, is_market_wide=True)
+            if not database.has_sent_weekly_report(chat_id, week_start)]
         if not recipients:
             return
 
@@ -299,10 +334,9 @@ class AlertScheduler:
             print("📅 오늘은 미국 시장 휴장일입니다. 마감 요약 알림을 건너뜁니다.")
             return
 
-        recipients = [chat_id for chat_id in sorted({
-            chat_id for chat_id, _ in database.get_all_subscriptions()
-        }) if database.should_send_alert(chat_id, is_market_wide=True)
-            and not database.has_sent_market_summary(chat_id, "US_CLOSE", today_str)]
+        recipients = [chat_id for chat_id in self._allowed_chats(
+            {chat_id for chat_id, _ in database.get_all_subscriptions()}, is_market_wide=True)
+            if not database.has_sent_market_summary(chat_id, "US_CLOSE", today_str)]
         if not recipients:
             return
 
@@ -344,6 +378,10 @@ class AlertScheduler:
         today_str = now_kst.strftime("%Y-%m-%d")
         hour = now_kst.hour
 
+        if today_str != self._korea_close_attempt_date:
+            self._korea_close_attempt_date = today_str
+            self._korea_close_attempts = 0
+
         # 종가 반영이 늦어져도 당일에는 다음 주기에 계속 재시도합니다.
         if hour == 15:
             if now_kst.minute < 30:
@@ -355,15 +393,23 @@ class AlertScheduler:
             print("📅 오늘은 한국 시장 휴장일입니다. 마감 요약 알림을 건너뜁니다.")
             return
 
-        recipients = [chat_id for chat_id in sorted({
-            chat_id for chat_id, _ in database.get_all_subscriptions()
-        }) if database.should_send_alert(chat_id, is_market_wide=True)
-            and not database.has_sent_market_summary(chat_id, "KR_CLOSE", today_str)]
+        recipients = [chat_id for chat_id in self._allowed_chats(
+            {chat_id for chat_id, _ in database.get_all_subscriptions()}, is_market_wide=True)
+            if not database.has_sent_market_summary(chat_id, "KR_CLOSE", today_str)]
         if not recipients:
             return
 
         try:
             print("🇰🇷 Sending Korea market close summary...")
+
+            if self._korea_close_attempts >= MAX_KOREA_CLOSE_ATTEMPTS:
+                return
+            if (self._korea_close_last_attempt is not None
+                    and now_kst - self._korea_close_last_attempt
+                    < timedelta(seconds=KOREA_CLOSE_RETRY_SECONDS)):
+                return
+            self._korea_close_attempts += 1
+            self._korea_close_last_attempt = now_kst
 
             data = market_indices.fetch_korea_market_close_data(today_str)
             if not data:
@@ -409,10 +455,9 @@ class AlertScheduler:
         if not market_calendar.is_korea_trading_day(now_kst):
             return
 
-        recipients = [chat_id for chat_id in sorted({
-            chat_id for chat_id, _ in database.get_all_subscriptions()
-        }) if database.should_send_alert(chat_id, is_market_wide=True)
-            and not database.has_sent_market_summary(chat_id, "EXTREME", today_str)]
+        recipients = [chat_id for chat_id in self._allowed_chats(
+            {chat_id for chat_id, _ in database.get_all_subscriptions()}, is_market_wide=True)
+            if not database.has_sent_market_summary(chat_id, "EXTREME", today_str)]
         if not recipients:
             return
 
@@ -496,8 +541,9 @@ class AlertScheduler:
                     recipients.append(chat_id)
 
             sent_chats = 0
+            allowed = set(self._allowed_chats(recipients, is_market_wide=True))
             for chat_id in recipients:
-                if not database.should_send_alert(chat_id, is_market_wide=True):
+                if chat_id not in allowed:
                     continue
 
                 pending = [
@@ -543,7 +589,7 @@ class AlertScheduler:
         if not subscribers:
             return
 
-        today_str = toss_api._market_local_date_str(time.time(), ticker)
+        today_str = toss_api.market_local_date_str(time.time(), ticker)
 
         try:
             # 최고치 데이터 가져오기
@@ -581,7 +627,7 @@ class AlertScheduler:
 
                 for chat_id in subscribers:
                     # 알람 수신 수준 확인 (개별 종목 중요 알림)
-                    if not database.should_send_alert(chat_id, is_important=True):
+                    if not database.level_allows(levels.get(chat_id, "ALL"), is_important=True):
                         continue
                     if database.has_sent_high_breakout_alert(chat_id, ticker, "ALL_TIME_HIGH", today_str):
                         continue
@@ -613,7 +659,7 @@ class AlertScheduler:
 
                 for chat_id in subscribers:
                     # 알람 수신 수준 확인 (개별 종목 중요 알림)
-                    if not database.should_send_alert(chat_id, is_important=True):
+                    if not database.level_allows(levels.get(chat_id, "ALL"), is_important=True):
                         continue
                     if database.has_sent_high_breakout_alert(chat_id, ticker, "WEEK52_HIGH", today_str):
                         continue
@@ -635,6 +681,18 @@ class AlertScheduler:
             return (now.hour, now.minute) >= (9, 0)
         now = market_calendar.get_us_eastern_now()
         return (now.hour, now.minute) >= (9, 30)
+
+    def _is_ticker_price_alert_active(self, ticker):
+        """
+        가격 변동 알림을 감시할 활성 시간대인지 확인합니다.
+        - 한국 주식: 한국 거래일
+        - 미국 주식: 데이장(전날 20:00 ET~04:00 ET)·프리·정규·애프터마켓
+          (일요일 20:00 ET = 월요일 낮 한국 시간 데이장 포함)
+        """
+        ticker_upper = ticker.upper()
+        if ticker_upper.endswith(".KS") or ticker_upper.endswith(".KQ"):
+            return market_calendar.is_korea_trading_day()
+        return market_calendar.is_us_price_alert_active()
 
     def _is_ticker_trading_day(self, ticker):
         """
@@ -696,7 +754,7 @@ class AlertScheduler:
         Also checks price change % alerts.
         """
         # 시장 현지 날짜 - 기술적 신호 하루 1회 제한에 사용
-        today_str = toss_api._market_local_date_str(time.time(), ticker)
+        today_str = toss_api.market_local_date_str(time.time(), ticker)
 
         closes = stock_data["closes"]
         current_price = stock_data["current_price"]
@@ -855,11 +913,12 @@ class AlertScheduler:
         stock_name = html.escape(str(stock_data.get("name", ticker)))
         ticker_safe = html.escape(str(ticker))
         
+        levels = database.get_alert_levels(subscribers)
         for event_info in events.values():
             sig_type = event_info["type"]
             for chat_id in subscribers:
                 # 알람 수신 수준 확인 (일반 기술적 신호: '모든 알람' 수준에서만 수신)
-                if not database.should_send_alert(chat_id):
+                if not database.level_allows(levels.get(chat_id, "ALL")):
                     continue
 
                 # 하루 1회 제한: 동일 신호 유형은 같은 날짜에 1번만 전송
@@ -920,7 +979,7 @@ class AlertScheduler:
             ticker_safe = html.escape(str(ticker))
 
             # 시장 현지 날짜
-            today_str = toss_api._market_local_date_str(time.time(), ticker)
+            today_str = toss_api.market_local_date_str(time.time(), ticker)
 
             # 알림 유형 결정
             if recommendation == "STRONG BUY":
@@ -967,9 +1026,10 @@ class AlertScheduler:
             alert_text += "\n<i>기술적 지표 기반 참고 신호이며 수익을 보장하지 않습니다.</i>"
 
             # 각 구독자에게 전송 (유형당 하루 1회 제한)
+            levels = database.get_alert_levels(subscribers)
             for chat_id in subscribers:
                 # 알람 수신 수준 확인 (개별 종목 중요 알림)
-                if not database.should_send_alert(chat_id, is_important=True):
+                if not database.level_allows(levels.get(chat_id, "ALL"), is_important=True):
                     continue
 
                 # 같은 유형(STRONG_BUY/STRONG_SELL)을 오늘 이미 보냈으면 스킵 (하루 1회)
