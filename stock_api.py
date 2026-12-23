@@ -15,6 +15,7 @@ import toss_api
 
 
 _nasdaq_close_cache = {}
+_nasdaq_fail_until = 0.0
 _naver_us_code_cache = {}
 _yahoo_crumb_lock = threading.Lock()
 _yahoo_crumb_state = {"opener": None, "crumb": None, "expires_at": 0.0, "fail_until": 0.0}
@@ -86,7 +87,7 @@ def _get_yahoo_v7_session(force=False):
 
 
 def _fetch_yahoo_v7_quote(ticker):
-    """Yahoo Finance v7 quote에서 프리/애프터/데이장(overnight) 시세를 조회합니다."""
+    """Yahoo Finance v7 quote에서 프리/애프터마켓 시세를 조회합니다."""
     encoded = urllib.parse.quote(ticker)
     for attempt in range(2):
         opener, crumb = _get_yahoo_v7_session(force=attempt > 0)
@@ -114,8 +115,6 @@ def _fetch_yahoo_v7_quote(ticker):
                 "pre_time": r.get("preMarketTime"),
                 "post_price": _parse_positive_float(r.get("postMarketPrice")),
                 "post_time": r.get("postMarketTime"),
-                "overnight_price": _parse_positive_float(r.get("overnightMarketPrice")),
-                "overnight_time": r.get("overnightMarketTime"),
                 "currency": r.get("currency"),
                 "name": r.get("longName") or r.get("shortName"),
                 "instrument_type": r.get("quoteType"),
@@ -202,7 +201,9 @@ def _fetch_us_extended_quote(ticker, session, window_start, window_end):
     """
     미국장 확장 세션(DAY/PRE/POST)의 실시간 체결가를 조회합니다.
     세션 시각 범위([window_start, window_end + 300]) 안의 신선한 체결가만 채택합니다.
-    우선순위: 토스증권 Open API(설정 시) → Yahoo v7 quote → 네이버 해외주식 실시간 API.
+    우선순위:
+    - DAY: 토스증권 Open API(설정 시) → 네이버 해외주식 실시간 API(OVERNIGHT)
+    - PRE/POST: 토스증권 Open API(설정 시) → Yahoo v7 quote → 네이버 해외주식 실시간 API
     """
     if session not in ("DAY", "PRE", "POST") or window_start is None or window_end is None:
         return None
@@ -232,30 +233,31 @@ def _fetch_us_extended_quote(ticker, session, window_start, window_end):
         except Exception:
             pass
 
-    # 2순위: Yahoo Finance v7 quote (overnightMarketPrice / preMarketPrice / postMarketPrice)
-    yahoo_fields = {
-        "DAY": ("overnight_price", "overnight_time"),
-        "PRE": ("pre_price", "pre_time"),
-        "POST": ("post_price", "post_time"),
-    }
-    vq = _fetch_yahoo_v7_quote(ticker)
-    if vq:
-        p_key, t_key = yahoo_fields[session]
-        price = vq.get(p_key)
-        ts = vq.get(t_key)
-        if _positive_number(price) and in_window(ts):
-            return {
-                "price": price,
-                "timestamp": int(ts),
-                "source": "yahoo_v7",
-                "currency": vq.get("currency") or "USD",
-                "name": vq.get("name"),
-                "regular_price": vq.get("regular_price"),
-                "regular_time": vq.get("regular_time"),
-            }
+    # 2순위: Yahoo Finance v7 quote (프리/애프터마켓만 지원, DAY/overnight 필드 없음)
+    if session != "DAY":
+        yahoo_fields = {
+            "PRE": ("pre_price", "pre_time"),
+            "POST": ("post_price", "post_time"),
+        }
+        vq = _fetch_yahoo_v7_quote(ticker)
+        if vq:
+            p_key, t_key = yahoo_fields[session]
+            price = vq.get(p_key)
+            ts = vq.get(t_key)
+            if _positive_number(price) and in_window(ts):
+                return {
+                    "price": price,
+                    "timestamp": int(ts),
+                    "source": "yahoo_v7",
+                    "currency": vq.get("currency") or "USD",
+                    "name": vq.get("name"),
+                    "regular_price": vq.get("regular_price"),
+                    "regular_time": vq.get("regular_time"),
+                }
 
-    # 3순위: 네이버 해외주식 실시간 API (overMarketPriceInfo: DAY_MARKET / PRE_MARKET / AFTER_MARKET)
-    naver_session = {"DAY": "DAY_MARKET", "PRE": "PRE_MARKET", "POST": "AFTER_MARKET"}[session]
+    # 3순위: 네이버 해외주식 실시간 API
+    # (overMarketPriceInfo.tradingSessionType: OVERNIGHT / PRE_MARKET / AFTER_MARKET)
+    naver_session = {"DAY": "OVERNIGHT", "PRE": "PRE_MARKET", "POST": "AFTER_MARKET"}[session]
     nq = _fetch_naver_us_quote(ticker)
     if nq and nq.get("over"):
         over = nq["over"]
@@ -274,6 +276,42 @@ def _fetch_us_extended_quote(ticker, session, window_start, window_end):
     return None
 
 
+def _daily_bars_from_chart(chart_result, ticker):
+    """Yahoo 일봉 chart result에서 [(ts, close)] 목록을 생성합니다.
+
+    마지막 봉의 close가 누락/비정상이고 meta.regularMarketPrice가 유효하며
+    regularMarketTime의 시장 현지 날짜가 마지막 봉 날짜와 같으면 그 값으로 채웁니다.
+    그 외 누락된 close는 건너뜁니다.
+    """
+    if not isinstance(chart_result, dict):
+        return []
+    timestamps = chart_result.get("timestamp") or []
+    try:
+        quote = (chart_result.get("indicators", {}).get("quote") or [{}])[0]
+    except (AttributeError, IndexError, TypeError):
+        quote = {}
+    if not isinstance(quote, dict):
+        quote = {}
+    closes = quote.get("close") or []
+    meta = chart_result.get("meta") or {}
+    last_idx = len(timestamps) - 1
+    fill_price = meta.get("regularMarketPrice") if isinstance(meta, dict) else None
+    fill_time = meta.get("regularMarketTime") if isinstance(meta, dict) else None
+    fill_valid = (_positive_number(fill_price) and isinstance(fill_time, (int, float)))
+    bars = []
+    for idx, ts in enumerate(timestamps):
+        close = closes[idx] if idx < len(closes) else None
+        if not _positive_number(close):
+            if (idx == last_idx and fill_valid
+                    and toss_api.market_local_date_str(fill_time, ticker)
+                    == toss_api.market_local_date_str(ts, ticker)):
+                close = fill_price
+            else:
+                continue
+        bars.append((ts, close))
+    return bars
+
+
 def _previous_trading_date(session_date, is_trading_day):
     """Return the trading day preceding the given market session date."""
     day = datetime.fromisoformat(session_date) - timedelta(days=1)
@@ -286,6 +324,7 @@ def _previous_trading_date(session_date, is_trading_day):
 
 def _get_nasdaq_previous_close(ticker, instrument_type, trade_date):
     """Read an exact dated US stock/ETF close from Nasdaq."""
+    global _nasdaq_fail_until
     if not trade_date:
         return None
     assetclasses = {"EQUITY": ("stocks",), "ETF": ("etf",)}.get(
@@ -294,6 +333,8 @@ def _get_nasdaq_previous_close(ticker, instrument_type, trade_date):
     cache_key = (ticker, trade_date)
     if cache_key in _nasdaq_close_cache:
         return _nasdaq_close_cache[cache_key]
+    if time.time() < _nasdaq_fail_until:
+        return None
 
     next_date = (datetime.fromisoformat(trade_date) + timedelta(days=1)).strftime("%Y-%m-%d")
     for assetclass in assetclasses:
@@ -304,6 +345,11 @@ def _get_nasdaq_previous_close(ticker, instrument_type, trade_date):
         url = f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(ticker)}/historical?{params}"
         try:
             data = _make_request(url, retries=1)
+            if data is None:
+                _nasdaq_fail_until = time.time() + 300
+                break
+            if not isinstance(data, dict):
+                continue
             if data.get("status", {}).get("rCode") != 200:
                 continue
             rows = data.get("data", {}).get("tradesTable", {}).get("rows", [])
@@ -319,19 +365,42 @@ def _get_nasdaq_previous_close(ticker, instrument_type, trade_date):
     return None
 
 
-def _get_us_previous_close(ticker, instrument_type, session_date, daily_bars):
-    """Use Nasdaq, or another provider's close only for the same prior date."""
+def _get_us_previous_close(ticker, instrument_type, session_date, daily_bars,
+                           meta=None, allow_fullday=False):
+    """Resolve the prior US trading day's regular close from verified sources.
+
+    Order: exact-dated daily bar (no network) → chart meta regularMarketPrice when
+    its timestamp matches the prior trading date → Nasdaq → meta fulldayPrice-change.
+    """
     trade_date = _previous_trading_date(session_date, market_calendar.is_us_trading_day)
     if not trade_date:
         return None
+    bars = list(daily_bars or [])
+    for ts, fallback_close in reversed(bars):
+        if (toss_api.market_local_date_str(ts, ticker) == trade_date
+                and _positive_number(fallback_close)):
+            return fallback_close
+
+    meta = meta if isinstance(meta, dict) else {}
+    reg_price = meta.get("regularMarketPrice")
+    reg_time = meta.get("regularMarketTime")
+    if (_positive_number(reg_price) and isinstance(reg_time, (int, float))
+            and toss_api.market_local_date_str(reg_time, ticker) == trade_date):
+        return reg_price
+
     close = _get_nasdaq_previous_close(ticker, instrument_type, trade_date)
     if close is not None:
         return close
-    for ts, fallback_close in reversed(list(daily_bars)):
-        if (toss_api.market_local_date_str(ts, ticker) == trade_date
-                and isinstance(fallback_close, (int, float))
-                and math.isfinite(fallback_close) and fallback_close > 0):
-            return fallback_close
+
+    if allow_fullday:
+        fullday_price = meta.get("fulldayPrice")
+        fullday_change = meta.get("fulldayChange")
+        if (_positive_number(fullday_price)
+                and isinstance(fullday_change, (int, float))
+                and math.isfinite(fullday_change)):
+            candidate = fullday_price - fullday_change
+            if _positive_number(candidate):
+                return candidate
     return None
 
 
@@ -449,8 +518,7 @@ def _fetch_us_price_alert_snapshot(ticker):
     try:
         day = daily["chart"]["result"][0]
         day_meta = day.get("meta", {}) or {}
-        daily_closes = day["indicators"]["quote"][0]["close"]
-        daily_bars = list(zip(day["timestamp"], daily_closes))
+        daily_bars = _daily_bars_from_chart(day, ticker)
         instrument_type = day_meta.get("instrumentType")
     except (KeyError, IndexError, TypeError, AttributeError):
         return None
@@ -462,7 +530,10 @@ def _fetch_us_price_alert_snapshot(ticker):
             return None
         trade_date = _previous_trading_date(session_date, market_calendar.is_us_trading_day)
         if instrument_type in ("EQUITY", "ETF"):
-            previous_close = _get_us_previous_close(ticker, instrument_type, session_date, daily_bars)
+            previous_close = _get_us_previous_close(
+                ticker, instrument_type, session_date, daily_bars,
+                meta=day_meta, allow_fullday=True,
+            )
         else:
             previous_close = None
             if trade_date:
@@ -508,7 +579,9 @@ def _fetch_us_price_alert_snapshot(ticker):
     cal_reg_end = market_calendar._us_et_naive_to_epoch(
         day_midnight.replace(hour=session_info["regular_end_hour"])
     )
-    cal_post_end = market_calendar._us_et_naive_to_epoch(day_midnight.replace(hour=20))
+    cal_post_end = market_calendar._us_et_naive_to_epoch(
+        day_midnight.replace(hour=session_info["regular_end_hour"] + 4)
+    )
 
     pre_bounds = bounds.get("pre") or (cal_pre_start, cal_reg_start)
     reg_bounds = bounds.get("regular") or (cal_reg_start, cal_reg_end)
@@ -554,7 +627,10 @@ def _fetch_us_price_alert_snapshot(ticker):
 
     # PRE 또는 REGULAR: 기준가는 전일 정규장 종가
     if instrument_type in ("EQUITY", "ETF"):
-        previous_close = _get_us_previous_close(ticker, instrument_type, session_date, daily_bars)
+        previous_close = _get_us_previous_close(
+            ticker, instrument_type, session_date, daily_bars,
+            meta=day_meta, allow_fullday=True,
+        )
     else:
         prev_date = _previous_trading_date(session_date, market_calendar.is_us_trading_day)
         previous_close = None
@@ -563,6 +639,12 @@ def _fetch_us_price_alert_snapshot(ticker):
                 if toss_api.market_local_date_str(ts, ticker) == prev_date and _positive_number(close):
                     previous_close = close
                     break
+    if not _positive_number(previous_close):
+        trade_date = _previous_trading_date(session_date, market_calendar.is_us_trading_day)
+        if trade_date:
+            previous_close = _get_us_regular_close_for_date(
+                ticker, trade_date, daily_bars, minute_result=day,
+            )
     if not _positive_number(previous_close):
         return None
 
@@ -576,8 +658,10 @@ def _fetch_us_price_alert_snapshot(ticker):
             if ext:
                 bars.append((ext["timestamp"], ext["price"], ext["price"], ext["price"]))
     else:
-        bars = (_extract_session_bars(minute, ticker, session_date, end_ts=reg_bounds[1])
-                if minute else [])
+        bars = (_extract_session_bars(
+            minute, ticker, session_date,
+            start_ts=pre_bounds[0], end_ts=reg_bounds[1],
+        ) if minute else [])
         ext = None
 
     if not bars:
@@ -617,8 +701,7 @@ def fetch_price_alert_snapshot(ticker):
     try:
         day = daily["chart"]["result"][0]
         minute = intraday["chart"]["result"][0]
-        daily_closes = day["indicators"]["quote"][0]["close"]
-        daily_bars = list(zip(day["timestamp"], daily_closes))
+        daily_bars = _daily_bars_from_chart(day, ticker)
         prev_date = _previous_trading_date(session_date, market_calendar.is_korea_trading_day)
         previous_close = None
         if prev_date:
@@ -727,20 +810,40 @@ def fetch_current_prices_batch(tickers):
     return result
 
 
+def _meta_previous_close(meta):
+    """Yahoo chart meta에서 전일 정규장 종가를 추출합니다 (chartPreviousClose 제외)."""
+    if not isinstance(meta, dict):
+        return None
+    previous_close = meta.get("previousClose") or meta.get("regularMarketPreviousClose")
+    if _positive_number(previous_close):
+        return previous_close
+    fullday_price = meta.get("fulldayPrice")
+    fullday_change = meta.get("fulldayChange")
+    if (_positive_number(fullday_price)
+            and isinstance(fullday_change, (int, float))
+            and math.isfinite(fullday_change)):
+        candidate = fullday_price - fullday_change
+        if _positive_number(candidate):
+            return candidate
+    return None
+
+
 def _get_realtime_price(ticker):
     """
     Get latest valid price from extended/overnight quotes or 1m/5m candles.
     Falls back to previous close if no data available.
     Returns: (current_price, previous_close, currency, market_state)
     """
-    if not toss_api.is_korean_ticker(ticker):
-        session_info = market_calendar.get_us_market_session(_us_now_eastern_from_epoch())
-        if session_info["session"] == "DAY":
-            ext = _fetch_us_extended_quote(
-                ticker, "DAY", session_info["window_start"], session_info["window_end"]
-            )
-            if ext:
-                return ext["price"], None, ext.get("currency") or "USD", "DAY"
+    is_us = not toss_api.is_korean_ticker(ticker)
+    session_info = (market_calendar.get_us_market_session(_us_now_eastern_from_epoch())
+                    if is_us else None)
+    if is_us and session_info["session"] == "DAY":
+        ext = _fetch_us_extended_quote(
+            ticker, "DAY", session_info["window_start"], session_info["window_end"]
+        )
+        if ext:
+            return ext["price"], None, ext.get("currency") or "USD", "DAY"
+        return None, None, None, "DAY"
 
     encoded_ticker = urllib.parse.quote(ticker)
 
@@ -765,9 +868,7 @@ def _get_realtime_price(ticker):
             currency = meta.get("currency", "USD")
             market_state = meta.get("marketState", "UNKNOWN")
 
-            previous_close = (meta.get("previousClose") or
-                            meta.get("regularMarketPreviousClose") or
-                            meta.get("chartPreviousClose"))
+            previous_close = _meta_previous_close(meta)
 
             # Use last valid close from 1m candles
             timestamps_1m = result.get("timestamp", [])
@@ -781,6 +882,12 @@ def _get_realtime_price(ticker):
 
             if current_price is None:
                 current_price = meta.get("regularMarketPrice")
+
+            if (is_us and session_info["active"] and latest_ts is not None
+                    and session_info["window_start"] is not None
+                    and latest_ts < session_info["window_start"] - 300):
+                current_price = None
+                latest_ts = None
         except (IndexError, AttributeError, TypeError):
             pass
 
@@ -802,9 +909,7 @@ def _get_realtime_price(ticker):
                 if market_state is None:
                     market_state = meta.get("marketState", "UNKNOWN")
                 if previous_close is None:
-                    previous_close = (meta.get("previousClose") or
-                                    meta.get("regularMarketPreviousClose") or
-                                    meta.get("chartPreviousClose"))
+                    previous_close = _meta_previous_close(meta)
 
                 timestamps_5m = result.get("timestamp", [])
                 closes_5m = result.get("indicators", {}).get("quote", [{}])[0].get("close", [])
@@ -817,12 +922,17 @@ def _get_realtime_price(ticker):
 
                 if current_price is None:
                     current_price = meta.get("regularMarketPrice")
+
+                if (is_us and session_info["active"] and latest_ts is not None
+                        and session_info["window_start"] is not None
+                        and latest_ts < session_info["window_start"] - 300):
+                    current_price = None
+                    latest_ts = None
             except (IndexError, AttributeError, TypeError):
                 pass
 
     # 프리·애프터마켓에서 분봉이 누락되었거나 지연된 경우 실시간 확장 세션 시세로 보완
-    if not toss_api.is_korean_ticker(ticker):
-        session_info = market_calendar.get_us_market_session(_us_now_eastern_from_epoch())
+    if is_us:
         if session_info["session"] in ("PRE", "POST"):
             if latest_ts is None or time.time() - latest_ts > 90:
                 ext = _fetch_us_extended_quote(
@@ -837,8 +947,12 @@ def _get_realtime_price(ticker):
     return current_price, previous_close, currency, market_state
 
 
-def _parse_yahoo_chart(data, min_points):
-    """Yahoo chart 응답 → 정제된 OHLCV dict. 비정상 봉/부족 데이터는 None."""
+def _parse_yahoo_chart(data, min_points, fill_last_close=False, ticker=None):
+    """Yahoo chart 응답 → 정제된 OHLCV dict. 비정상 봉/부족 데이터는 None.
+
+    fill_last_close=True이면 마지막 봉의 close가 누락됐을 때 meta.regularMarketPrice를
+    사용합니다(regularMarketTime의 시장 현지 날짜가 마지막 봉 날짜와 같을 때만).
+    """
     try:
         result = data.get("chart", {}).get("result", [{}])[0]
         meta = result.get("meta", {})
@@ -854,8 +968,42 @@ def _parse_yahoo_chart(data, min_points):
     def finite(value):
         return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
+    last_idx = len(timestamps) - 1
+    last_close_fill = None
+    prev_close_fill = None
+    prev_trade_date = None
+    if fill_last_close and ticker:
+        close_col = columns.get("close") or []
+        last_close = close_col[last_idx] if last_idx < len(close_col) else None
+        if not finite(last_close):
+            reg_price = meta.get("regularMarketPrice")
+            reg_time = meta.get("regularMarketTime")
+            if (_positive_number(reg_price) and isinstance(reg_time, (int, float))
+                    and toss_api.market_local_date_str(reg_time, ticker)
+                    == toss_api.market_local_date_str(timestamps[last_idx], ticker)):
+                last_close_fill = reg_price
+        if not toss_api.is_korean_ticker(ticker):
+            session_info = market_calendar.get_us_market_session(_us_now_eastern_from_epoch())
+            if session_info["session"] != "POST":
+                prev_trade_date = _previous_trading_date(
+                    session_info["session_date"], market_calendar.is_us_trading_day)
+                full_price = meta.get("fulldayPrice")
+                full_change = meta.get("fulldayChange")
+                if (_positive_number(full_price) and isinstance(full_change, (int, float))
+                        and math.isfinite(full_change)):
+                    candidate = full_price - full_change
+                    if _positive_number(candidate):
+                        prev_close_fill = candidate
+
     for i, ts in enumerate(timestamps):
         bar = {name: (cols[i] if i < len(cols) else None) for name, cols in columns.items()}
+        if i == last_idx and last_close_fill is not None and not finite(bar["close"]):
+            bar["close"] = last_close_fill
+        elif (prev_close_fill is not None and prev_trade_date and not finite(bar["close"])
+                and toss_api.market_local_date_str(ts, ticker) == prev_trade_date
+                and finite(bar["high"]) and finite(bar["low"])
+                and bar["low"] <= prev_close_fill <= bar["high"]):
+            bar["close"] = prev_close_fill
         if not (finite(bar["close"]) and finite(bar["high"]) and finite(bar["low"]) and finite(bar["open"])):
             continue
         cleaned["timestamps"].append(ts)
@@ -894,7 +1042,7 @@ def _get_daily_data(ticker, range_str="1y"):
     if not data:
         return None
 
-    cleaned = _parse_yahoo_chart(data, min_points=20)
+    cleaned = _parse_yahoo_chart(data, min_points=20, fill_last_close=True, ticker=ticker)
     if not cleaned:
         return None
 
@@ -902,10 +1050,12 @@ def _get_daily_data(ticker, range_str="1y"):
     # 장 마감 후 다음 세션으로 넘어갈 수 있어 오늘 일봉과 비교할 기준으로 부적합합니다.
     instrument_type = cleaned["instrument_type"]
     if not toss_api.is_korean_ticker(ticker) and instrument_type in ("EQUITY", "ETF"):
-        session_date = market_calendar.get_us_market_session(_us_now_eastern_from_epoch())["session_date"]
+        session_info = market_calendar.get_us_market_session(_us_now_eastern_from_epoch())
         prev_close = _get_us_previous_close(
-            ticker, instrument_type, session_date,
+            ticker, instrument_type, session_info["session_date"],
             zip(cleaned["timestamps"], cleaned["closes"]),
+            meta=_chart_meta(data),
+            allow_fullday=(session_info["session"] != "POST"),
         )
     else:
         prev_close = toss_api._compute_previous_close(cleaned, ticker)
@@ -931,7 +1081,8 @@ def _get_intraday_data(ticker, interval="5m", range_str="5d"):
     반환: { closes, highs, lows, opens, volumes, timestamps, currency }
     """
     encoded_ticker = urllib.parse.quote(ticker)
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?range={range_str}&interval={interval}&includePrePost=true"
+    # 프리/애프터마켓의 저유동성 봉이 단기 지표를 왜곡하지 않도록 정규장 봉만 사용합니다.
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?range={range_str}&interval={interval}&includePrePost=false"
 
     data = _make_request(url)
     if not data:
@@ -1114,9 +1265,11 @@ def _fetch_stock_data_toss(ticker, price_cache=None):
         previous_close = daily.get("previous_close")
         if not toss_api.is_korean_ticker(ticker):
             session_date = market_calendar.get_us_market_session(_us_now_eastern_from_epoch())["session_date"]
-            previous_close = _get_us_previous_close(
+            verified = _get_us_previous_close(
                 ticker, None, session_date, zip(daily["timestamps"], daily["closes"])
             )
+            if verified is not None:
+                previous_close = verified
 
         return {
             "ticker": ticker,
@@ -1324,6 +1477,12 @@ def fetch_weekly_change(ticker):
     week_end_price = None
     week_start_date = None
     week_end_date = None
+    is_korea = toss_api.is_korean_ticker(ticker)
+
+    def _is_trading_date(date_str):
+        day = datetime.strptime(date_str, "%Y-%m-%d")
+        return (market_calendar.is_korea_trading_day(day) if is_korea
+                else market_calendar.is_us_trading_day(day))
 
     for i in range(len(timestamps)):
         date_str = toss_api.market_local_date_str(timestamps[i], ticker)
@@ -1334,8 +1493,11 @@ def fetch_weekly_change(ticker):
             week_end_price = closes[i]
             week_end_date = date_str
 
-    # 금요일 데이터가 없으면 (휴장 등) 가장 가까운 이전 거래일 사용
+    # 금요일 데이터가 없으면 (휴장 등) 가장 가까운 이전 거래일 사용.
+    # 금요일이 거래일이었다면 데이터 누락이므로 이전 거래일로 대체하지 않습니다.
     if week_end_price is None:
+        if _is_trading_date(last_friday_str):
+            return None
         for i in range(len(timestamps) - 1, -1, -1):
             date_str = toss_api.market_local_date_str(timestamps[i], ticker)
             if date_str < last_friday_str and date_str >= last_monday_str:
@@ -1343,8 +1505,11 @@ def fetch_weekly_change(ticker):
                 week_end_date = date_str
                 break
 
-    # 월요일 데이터가 없으면 (휴장 등) 가장 가까운 이후 거래일 사용
+    # 월요일 데이터가 없으면 (휴장 등) 가장 가까운 이후 거래일 사용.
+    # 월요일이 거래일이었다면 데이터 누락이므로 화요일 시가로 대체하지 않습니다.
     if week_start_price is None:
+        if _is_trading_date(last_monday_str):
+            return None
         for i in range(len(timestamps)):
             date_str = toss_api.market_local_date_str(timestamps[i], ticker)
             if date_str > last_monday_str and date_str <= last_friday_str:
@@ -1384,10 +1549,12 @@ def _fetch_current_price_only_toss(ticker, price_cache=None):
         daily_prev_close = daily.get("previous_close") if daily else None
         if not toss_api.is_korean_ticker(ticker):
             session_date = market_calendar.get_us_market_session(_us_now_eastern_from_epoch())["session_date"]
-            daily_prev_close = _get_us_previous_close(
+            verified = _get_us_previous_close(
                 ticker, None, session_date,
                 zip(daily["timestamps"], daily["closes"]) if daily else [],
             )
+            if verified is not None:
+                daily_prev_close = verified
 
         toss_symbol = toss_api.to_toss_symbol(ticker)
         price_info = None

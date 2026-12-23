@@ -1,7 +1,8 @@
 import html
+import math
 import time
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta, time as dt_time
 import price_alerts
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from config import CHECK_INTERVAL, PRICE_CHECK_INTERVAL, MARKET_GUARD_INTERVAL
@@ -20,6 +21,22 @@ KOREA_CLOSE_RETRY_SECONDS = 300
 MAX_KOREA_CLOSE_ATTEMPTS = 8
 WEEKLY_REPORT_LAST_WEEKDAY = 1  # 월요일, 화요일까지 보정 전송
 WEEKLY_REPORT_START_HOUR = 8
+PREDICTION_COST_BPS = 10.0
+PREDICTION_HORIZON_DAYS = {"daily": 5, "short": 1, "weekly": 20, "alert": 5}
+DIRECTIONAL_RECOMMENDATIONS = ("BUY", "STRONG BUY", "SELL", "STRONG SELL")
+
+
+def _prediction_hit(recommendation, forward_return_pct):
+    """Whether a recommendation's evaluated return counts as a hit."""
+    rec = str(recommendation or "").strip().upper()
+    if rec in ("BUY", "STRONG BUY"):
+        return forward_return_pct > 0
+    if rec in ("SELL", "STRONG SELL"):
+        return forward_return_pct < 0
+    if rec == "HOLD":
+        return abs(forward_return_pct) <= 2.5
+    return False
+
 
 class AlertScheduler:
     def __init__(self, bot_instance):
@@ -38,6 +55,7 @@ class AlertScheduler:
         self._korea_close_last_attempt = None
         self._last_prune_date = None
         self.weekly_report_thread = None
+        self._session_extremes = {}
 
     def start(self):
         """Start the background alert scheduler thread."""
@@ -80,6 +98,7 @@ class AlertScheduler:
         while self.is_running:
             try:
                 self._maybe_prune_history()
+                self._evaluate_due_predictions()
                 self._check_us_market_close_alert()
                 self._check_extreme_market_conditions()
                 self._check_index_high_breakouts()
@@ -121,6 +140,7 @@ class AlertScheduler:
                 try:
                     data = future.result()
                     if data:
+                        data = self._merge_session_extremes(ticker, data)
                         self._check_price_change_alerts(ticker, data["current_price"],
                             data["currency"], candidates[ticker], data)
                 except Exception as exc:
@@ -275,6 +295,91 @@ class AlertScheduler:
         deleted_before = database.prune_history()
         print(f"🧹 Alert history pruned (older than {deleted_before}).")
 
+    def _is_evaluation_session_closed(self, ticker):
+        """True once the ticker's market regular session has closed for the day."""
+        if toss_api.is_korean_ticker(ticker):
+            return market_calendar.get_korea_now().time() >= dt_time(15, 30)
+        now_et = market_calendar.get_us_eastern_now()
+        session = market_calendar.get_us_market_session(now_et).get("session")
+        if session == "CLOSED":
+            return True
+        close_hour = 13 if market_calendar.is_us_early_close_day(now_et) else 16
+        return now_et.time() >= dt_time(close_hour, 0)
+
+    def _evaluate_due_predictions(self):
+        """Evaluate predictions whose trading-day horizon has elapsed."""
+        predictions = database.get_unevaluated_predictions(limit=100)
+        if not predictions:
+            return
+
+        now = time.time()
+        due_by_ticker = {}
+        for row in predictions:
+            ticker = row["ticker"]
+            today = toss_api.market_local_date_str(now, ticker)
+            due_date = row["due_date"]
+            if not due_date or due_date > today:
+                continue
+            # On the due date itself, wait for that market's regular close.
+            if due_date == today and not self._is_evaluation_session_closed(ticker):
+                continue
+            due_by_ticker.setdefault(ticker, []).append(row)
+        if not due_by_ticker:
+            return
+
+        evaluated = 0
+        for ticker, rows in due_by_ticker.items():
+            today = toss_api.market_local_date_str(now, ticker)
+            closes_by_date = {}
+            daily = None
+            try:
+                daily = stock_api._get_daily_data(ticker)
+            except Exception as exc:
+                print(f"Prediction evaluation daily fetch failed for {ticker}: {exc}")
+            if daily:
+                for ts, close in zip(daily.get("timestamps", []), daily.get("closes", [])):
+                    if (isinstance(close, (int, float)) and not isinstance(close, bool)
+                            and close > 0):
+                        closes_by_date[toss_api.market_local_date_str(ts, ticker)] = close
+            fallback_price = None
+            if not daily:
+                try:
+                    price_info = stock_api.fetch_current_price_only(ticker)
+                except Exception as exc:
+                    print(f"Prediction evaluation price fetch failed for {ticker}: {exc}")
+                    price_info = None
+                fallback_price = (price_info or {}).get("price")
+                if (not isinstance(fallback_price, (int, float))
+                        or isinstance(fallback_price, bool) or fallback_price <= 0):
+                    fallback_price = None
+
+            for row in rows:
+                basis_price = row["basis_price"]
+                if (not isinstance(basis_price, (int, float))
+                        or isinstance(basis_price, bool) or basis_price <= 0):
+                    continue
+                due_date = row["due_date"]
+                price = closes_by_date.get(due_date)
+                if price is None and due_date < today and daily and daily.get("closes"):
+                    # 기한 지난 예측만 최근 확정 종가로 보완합니다. 당일은 종가 확정을 기다립니다.
+                    price = daily["closes"][-1]
+                if price is None:
+                    price = fallback_price
+                if (not isinstance(price, (int, float)) or isinstance(price, bool)
+                        or price <= 0):
+                    continue
+                forward_return_pct = (price / basis_price - 1) * 100
+                recommendation = str(row["recommendation"] or "").strip().upper()
+                if recommendation in DIRECTIONAL_RECOMMENDATIONS:
+                    forward_return_pct -= PREDICTION_COST_BPS / 100.0
+                hit = _prediction_hit(recommendation, forward_return_pct)
+                database.record_prediction_outcome(
+                    row["id"], price, round(forward_return_pct, 4), 1 if hit else 0)
+                evaluated += 1
+
+        if evaluated:
+            print(f"📈 Evaluated {evaluated} due prediction(s).")
+
     def _check_weekly_report(self):
         """월요일 08:00부터 화요일까지, 아직 전송하지 않은 채팅에 리포트를 보낸다."""
         now_kst = market_calendar.get_korea_now()
@@ -316,6 +421,19 @@ class AlertScheduler:
         except Exception as e:
             print(f"Error sending weekly market report: {e}")
 
+    @staticmethod
+    def _is_final_us_close_quote(quote, close_ts):
+        """종가 확정 시각 이후의 유효한 지수 시세인지 확인합니다."""
+        if not isinstance(quote, dict):
+            return False
+        value = quote.get("value")
+        quote_time = quote.get("quote_time")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            return False
+        if isinstance(quote_time, bool) or not isinstance(quote_time, (int, float)):
+            return False
+        return quote_time >= close_ts
+
     def _check_us_market_close_alert(self):
         """
         미국장 마감 후 (미국 동부 기준 16:00~23:59) 시장 요약 알림을 전송합니다.
@@ -345,12 +463,16 @@ class AlertScheduler:
 
             data = market_indices.fetch_all_indices()
             indices = data.get("indices") or {}
+            close_hour = 13 if market_calendar.is_us_early_close_day(now_et) else 16
+            close_ts = market_calendar._us_et_naive_to_epoch(
+                datetime.strptime(today_str, "%Y-%m-%d").replace(hour=close_hour)
+            )
             valid = sum(
                 1 for key in ("sp500", "nasdaq", "dow")
-                if isinstance((indices.get(key) or {}).get("value"), (int, float))
+                if self._is_final_us_close_quote(indices.get(key), close_ts)
             )
             if valid < 2:
-                print("US index quotes are not ready; retrying next cycle.")
+                print("US index quotes are not final; retrying next cycle.")
                 return
 
             report_text = market_indices.format_us_market_close_report(data)
@@ -589,6 +711,7 @@ class AlertScheduler:
         if not subscribers:
             return
 
+        levels = database.get_alert_levels(subscribers)
         today_str = toss_api.market_local_date_str(time.time(), ticker)
 
         try:
@@ -1027,6 +1150,7 @@ class AlertScheduler:
 
             # 각 구독자에게 전송 (유형당 하루 1회 제한)
             levels = database.get_alert_levels(subscribers)
+            sent_any = False
             for chat_id in subscribers:
                 # 알람 수신 수준 확인 (개별 종목 중요 알림)
                 if not database.level_allows(levels.get(chat_id, "ALL"), is_important=True):
@@ -1039,12 +1163,56 @@ class AlertScheduler:
                 sent = self._send_alert_with_topic(chat_id, alert_text)
                 if sent is None:
                     continue
+                sent_any = True
                 database.record_recommendation_alert(chat_id, ticker, today_str, alert_type, current_price)
+
+            if sent_any:
+                try:
+                    market = "KR" if toss_api.is_korean_ticker(ticker) else "US"
+                    horizon_days = PREDICTION_HORIZON_DAYS["alert"]
+                    due_date = market_calendar.add_trading_days(today_str, horizon_days, market)
+                    database.record_prediction(
+                        ticker, "alert", recommendation, confidence, analysis.get("score"),
+                        current_price, today_str, horizon_days, due_date,
+                        currency=stock_data.get("currency"),
+                    )
+                except Exception as record_exc:
+                    print(f"Error recording alert prediction for {ticker}: {record_exc}")
 
             print(f"📢 Recommendation alert sent for {ticker}: {recommendation}")
 
         except Exception as e:
             print(f"Error checking recommendation alerts for {ticker}: {e}")
+
+    def _merge_session_extremes(self, ticker, data):
+        """가격 알림 폴링에서 관측한 세션 고가/저가를 누적해 스냅샷에 반영합니다."""
+        def positive(value):
+            return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value) and value > 0)
+
+        key = (ticker, data.get("alert_key_date"), data.get("alert_session"))
+        high = data.get("session_high")
+        low = data.get("session_low")
+        high = high if positive(high) else None
+        low = low if positive(low) else None
+
+        previous = self._session_extremes.get(key)
+        if previous is not None:
+            prev_high, prev_low = previous
+            high = prev_high if high is None else max(high, prev_high)
+            low = prev_low if low is None else min(low, prev_low)
+
+        if high is None or low is None:
+            return data
+
+        if len(self._session_extremes) > 512:
+            self._session_extremes.clear()
+        self._session_extremes[key] = (high, low)
+
+        merged = dict(data)
+        merged["session_high"] = high
+        merged["session_low"] = low
+        return merged
 
     def _check_price_change_alerts(self, ticker, current_price, currency, subscribers, stock_data):
         price_alerts.check_price_changes(self, ticker, current_price, currency, subscribers, stock_data)

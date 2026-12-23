@@ -101,6 +101,34 @@ def _cached(key, fetch_fn):
     return value
 
 
+def _finite_number(value):
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return value
+    return None
+
+
+def _positive_finite(value):
+    number = _finite_number(value)
+    return number if number is not None and number > 0 else None
+
+
+def _utc_date(epoch):
+    return time.strftime("%Y-%m-%d", time.gmtime(epoch))
+
+
+def _fill_last_close_from_meta(timestamps, closes, meta):
+    """마지막 봉의 누락된 close를 같은 UTC 날짜의 regularMarketPrice로 보완합니다."""
+    filled = list(closes or [])
+    if not filled or not timestamps or filled[-1] is not None:
+        return filled
+    price = _positive_finite(meta.get("regularMarketPrice"))
+    market_time = _finite_number(meta.get("regularMarketTime"))
+    if (price is not None and market_time is not None
+            and _utc_date(timestamps[-1]) == _utc_date(market_time)):
+        filled[-1] = price
+    return filled
+
+
 def _fetch_yahoo_quote(symbol, label, digits=2, change_digits=2):
     """
     Yahoo Finance chart API에서 단일 시세(지수/환율 등)를 조회합니다.
@@ -124,10 +152,26 @@ def _fetch_yahoo_quote(symbol, label, digits=2, change_digits=2):
             chart_result = data.get("chart", {}).get("result", [{}])[0]
             meta = chart_result.get("meta", {})
 
-            current_price = meta.get("regularMarketPrice")
+            current_price = _positive_finite(meta.get("fulldayPrice"))
+            if current_price is None:
+                current_price = meta.get("regularMarketPrice")
 
-            # 전일 종가: daily OHLC 데이터에서 직접 추출 (meta.chartPreviousClose는 range=10d일 때 부정확)
-            previous_close = _extract_previous_close_from_daily(chart_result)
+            # 전일 종가: fulldayChange 우선, 실패 시 daily OHLC/변동률/메타 순으로 폴백
+            previous_close = None
+            fullday_change = _finite_number(meta.get("fulldayChange"))
+            if _finite_number(current_price) is not None and fullday_change is not None:
+                candidate = current_price - fullday_change
+                if candidate > 0:
+                    previous_close = candidate
+            if previous_close is None:
+                previous_close = _extract_previous_close_from_daily(chart_result)
+            if previous_close is None:
+                pct = _finite_number(meta.get("regularMarketChangePercent"))
+                price = _finite_number(current_price)
+                if pct is not None and pct > -100 and price is not None:
+                    candidate = price / (1 + pct / 100)
+                    if candidate > 0:
+                        previous_close = candidate
             if previous_close is None:
                 previous_close = meta.get("chartPreviousClose") or meta.get("previousClose")
 
@@ -147,6 +191,7 @@ def _fetch_yahoo_quote(symbol, label, digits=2, change_digits=2):
                     "change_pct": round(change_pct, 2),
                     "previous_close": round(previous_close, digits),
                     "day_high": day_high,
+                    "quote_time": meta.get("regularMarketTime"),
                 }
     except Exception as e:
         print(f"Error fetching {label}: {e}")
@@ -218,51 +263,32 @@ def _extract_previous_close_from_daily(chart_result):
     None 으로 섞여 있고, 조회 시점(장 전/장중/장마감)에 따라 현재가(regularMarketPrice)에
     해당하는 캔들의 위치가 달라질 수 있습니다.
 
-    따라서 고정 인덱스(예: [-1], [-2])를 사용하지 않고 아래 우선순위로 동적으로 계산합니다.
-      1. 현재가(regularMarketPrice)와 일치하는 캔들의 직전 유효 close
-         (조회 시점이 달라도 항상 '현재 세션 이전 종가'를 정확히 찾음)
-      2. 마지막 날짜 이전 날짜의 마지막 유효 close (타임스탬프 기반, stock_api.py와 동일 패턴)
-      3. 유효 close가 1개뿐이면 그 값을 반환
+    마지막 봉의 close가 None이고 regularMarketTime과 같은 UTC 날짜면
+    regularMarketPrice로 보완한 뒤, regularMarketTime(없으면 마지막 유효 봉)의
+    UTC 날짜보다 엄격히 이전 날짜의 마지막 유효 close를 반환합니다.
+    이전 날짜가 없으면 마지막 유효 close를 반환합니다.
     """
     try:
         quote = chart_result.get("indicators", {}).get("quote", [{}])[0]
-        closes = quote.get("close", []) or []
         timestamps = chart_result.get("timestamp", []) or []
         meta = chart_result.get("meta", {})
-        current_price = meta.get("regularMarketPrice")
+        closes = _fill_last_close_from_meta(
+            timestamps, quote.get("close", []) or [], meta)
 
-        # 정렬된 (timestamp, close) 유효 페어만 추출 (None 제외)
-        pairs = []
-        for ts, c in zip(timestamps, closes):
-            if c is None:
-                continue
-            pairs.append((ts, c))
-
+        pairs = [(ts, c) for ts, c in zip(timestamps, closes) if c is not None]
         if not pairs:
             return None
 
-        # 1순위: 현재가와 일치하는 캔들의 직전 유효 close
-        if current_price is not None:
-            tolerance = max(1e-6, abs(current_price) * 0.001)
-            match_idx = None
-            for i, (_, c) in enumerate(pairs):
-                if abs(c - current_price) <= tolerance:
-                    match_idx = i  # 마지막 일치 인덱스를 유지
-            if match_idx is not None and match_idx > 0:
-                return pairs[match_idx - 1][1]
+        market_time = _finite_number(meta.get("regularMarketTime"))
+        if market_time is not None:
+            current_date = _utc_date(market_time)
+        else:
+            current_date = _utc_date(pairs[-1][0])
 
-        # 2순위: 타임스탬프 기반 - 마지막 날짜(오늘) 이전 날짜의 마지막 유효 close
-        # 한국 지수이므로 KST(UTC+9) 기준으로 날짜를 판별
-        def _kst_date(ts):
-            return time.strftime("%Y-%m-%d", time.gmtime(ts + 9 * 60 * 60))
-
-        last_date = _kst_date(pairs[-1][0])
-        for i in range(len(pairs) - 1, -1, -1):
-            ts, c = pairs[i]
-            if _kst_date(ts) != last_date:
+        for ts, c in reversed(pairs):
+            if _utc_date(ts) < current_date:
                 return c
 
-        # 3순위: 같은 날짜만 존재하면 마지막 유효 close
         return pairs[-1][1]
     except (IndexError, AttributeError, TypeError):
         return None
@@ -459,8 +485,10 @@ def _fetch_weekly_change(symbol):
             result = data.get("chart", {}).get("result", [{}])[0]
             timestamps = result.get("timestamp", [])
             quote = result.get("indicators", {}).get("quote", [{}])[0]
-            closes = quote.get("close", [])
-            opens = quote.get("open", [])
+            meta = result.get("meta", {})
+            closes = _fill_last_close_from_meta(
+                timestamps, quote.get("close", []) or [], meta)
+            opens = quote.get("open", []) or []
 
             # 유효한 (timestamp, open, close) 페어만 추출
             pairs = []
@@ -497,6 +525,12 @@ def _fetch_weekly_change(symbol):
             # 지난주 월요일 시가와 금요일 종가 찾기
             week_start_price = None
             week_end_price = None
+            market = "KR" if symbol in _KOREA_INDEX_SYMBOLS else "US"
+
+            def _is_trading_date(date_str):
+                day = datetime.strptime(date_str, "%Y-%m-%d")
+                return (market_calendar.is_korea_trading_day(day) if market == "KR"
+                        else market_calendar.is_us_trading_day(day))
 
             for i in range(len(pairs)):
                 ts, o, c = pairs[i]
@@ -506,8 +540,11 @@ def _fetch_weekly_change(symbol):
                 if date_str == last_friday_str:
                     week_end_price = c
 
-            # 금요일 데이터가 없으면 (휴장 등) 가장 가까운 이전 거래일 사용
+            # 금요일 데이터가 없으면 (휴장 등) 가장 가까운 이전 거래일 사용.
+            # 금요일이 거래일이었다면 데이터 누락이므로 이전 거래일로 대체하지 않습니다.
             if week_end_price is None:
+                if _is_trading_date(last_friday_str):
+                    return None
                 for i in range(len(pairs) - 1, -1, -1):
                     ts, o, c = pairs[i]
                     date_str = _kst_date(ts)
@@ -515,8 +552,11 @@ def _fetch_weekly_change(symbol):
                         week_end_price = c
                         break
 
-            # 월요일 데이터가 없으면 (휴장 등) 가장 가까운 이후 거래일 사용
+            # 월요일 데이터가 없으면 (휴장 등) 가장 가까운 이후 거래일 사용.
+            # 월요일이 거래일이었다면 데이터 누락이므로 화요일 시가로 대체하지 않습니다.
             if week_start_price is None:
+                if _is_trading_date(last_monday_str):
+                    return None
                 for i in range(len(pairs)):
                     ts, o, c = pairs[i]
                     date_str = _kst_date(ts)

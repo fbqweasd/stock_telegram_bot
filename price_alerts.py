@@ -59,7 +59,12 @@ def check_price_changes(scheduler, ticker, current_price, currency, subscribers,
                 unit = html.escape(str(currency))
                 pct_str = f"{magnitude:.2f}".rstrip("0").rstrip(".")
                 prefix = f"{session_label} " if alert_session in ("DAY", "PRE", "POST") else ""
-                range_scope = session_label if alert_session in ("DAY", "PRE", "POST") else "당일"
+                if alert_session in ("DAY", "PRE", "POST"):
+                    range_scope = session_label
+                elif alert_session == "REGULAR":
+                    range_scope = "프리·정규장"
+                else:
+                    range_scope = "당일"
                 footnote = SESSION_FOOTNOTES.get(
                     alert_session,
                     "<i>프리·정규장 분봉 기준. 조회 사이에 지나간 도달도 안내합니다.</i>",

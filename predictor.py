@@ -17,9 +17,13 @@ def predict_buy_sell_prices(stock_data):
     """
     Analyze stock data with technical indicators and return buy/sell recommendation.
     
-    Uses 8 indicators: RSI, MACD, Bollinger Bands, SMA 20/50, Volume, S/R, ATR, Market Regime.
+    Uses 8 indicators: RSI, MACD, Bollinger Bands, SMA 20/50/120, Volume, S/R, ATR, Market Regime.
     Market regime adjusts weights: trend indicators in trends, mean-reversion in ranges.
-    
+    Recommendations require trend alignment (SMA20/50, and SMA50/120 for buys), at least two
+    agreeing directional signals (four for STRONG BUY), and sell signals additionally require
+    a TRENDING_DOWN regime, negative MACD momentum and RSI below 60. Confidence is a capped
+    agreement-based signal strength, not a calibrated probability.
+
     Returns: { recommendation, confidence, indicators, score, signals, ... }
     """
     closes = stock_data.get("closes")
@@ -41,6 +45,7 @@ def predict_buy_sell_prices(stock_data):
     macd_line, signal_line, histogram = calculate_macd(closes, fast=12, slow=26, signal=9)
     sma_20 = middle_bands
     sma_50 = calculate_sma(closes, period=50)
+    sma_120 = calculate_sma(closes, period=120)
     atr_list = calculate_atr(highs, lows, closes, period=14)
     support, resistance = find_support_resistance(highs, lows, closes, period=20)
     volume_ratio = calculate_volume_trend(volumes, period=20)
@@ -62,6 +67,7 @@ def predict_buy_sell_prices(stock_data):
     hist_val = _last_valid(histogram)
     sma20_val = _last_valid(sma_20)
     sma50_val = _last_valid(sma_50, sma20_val)
+    sma120_val = _last_valid(sma_120)
     atr_val = _last_valid(atr_list)
     
     # Safety check
@@ -258,59 +264,48 @@ def predict_buy_sell_prices(stock_data):
     trend_up = sma20_val is not None and sma50_val is not None and sma20_val > sma50_val
     trend_down = sma20_val is not None and sma50_val is not None and sma20_val < sma50_val
 
-    if score >= strong_buy_threshold and not trend_down:
-        recommendation = "STRONG BUY"
-        confidence = min(95, 70 + int(abs(score) * 2.5))
-    elif score >= buy_threshold:
-        recommendation = "BUY"
-        confidence = min(90, 55 + int(abs(score) * 5))
-    elif score <= strong_sell_threshold and not trend_up:
-        recommendation = "STRONG SELL"
-        confidence = min(95, 70 + int(abs(score) * 2.5))
-    elif score <= sell_threshold:
-        recommendation = "SELL"
-        confidence = min(90, 55 + int(abs(score) * 5))
-    else:
-        recommendation = "HOLD"
-        # 중립 구간에서도 점수 방향성 표시
-        if score > 0:
-            confidence = 55 + int(score * 5)
-        elif score < 0:
-            confidence = 55 + int(abs(score) * 5)
-        else:
-            confidence = 50
-    
-    # 수정 3: 신뢰도 계산 개선 - 지표 일치도 반영
-    # 모든 지표가 같은 방향이면 신뢰도 +10, 충돌이 있으면 -10
     signals = [text for text, _ in scored_signals]
     positive_signals = sum(1 for _, direction in scored_signals if direction > 0)
     negative_signals = sum(1 for _, direction in scored_signals if direction < 0)
-    
-    if recommendation in ("STRONG BUY", "BUY"):
-        if positive_signals >= 3 and negative_signals == 0:
-            confidence += 10  # 모든 지표가 매수 방향
-        elif negative_signals >= 2:
-            confidence -= 10  # 지표 충돌
-    elif recommendation in ("STRONG SELL", "SELL"):
-        if negative_signals >= 3 and positive_signals == 0:
-            confidence += 10  # 모든 지표가 매도 방향
-        elif positive_signals >= 2:
-            confidence -= 10  # 지표 충돌
-    
-    # 수정 6: 매도 신호에 추세 확인 조건 추가
-    if recommendation in ("SELL", "STRONG SELL"):
-        if sma20_val is not None and sma50_val is not None:
-            if sma20_val > sma50_val:  # 상승 추세인데 매도 신호
-                confidence -= 5  # 신뢰도 낮춤
-            elif sma20_val < sma50_val:  # 하락 추세인데 매도 신호
-                confidence += 5  # 신뢰도 높임
-    
-    # 스퀴즈 상태에서는 신뢰도 조정 (수정 5)
-    if is_squeeze:
-        confidence += 5  # 스퀴즈 후 방향성 돌파 가능성
-    
-    # Limit confidence
-    confidence = min(95, max(25, round(confidence)))
+    buy_confirmed = positive_signals >= 2 and positive_signals > negative_signals
+    sell_confirmed = negative_signals >= 2 and negative_signals > positive_signals
+    strong_buy_confirmed = positive_signals >= 4 and negative_signals == 0
+    strong_sell_confirmed = negative_signals >= 3 and positive_signals == 0
+    # 장기 추세(SMA50 vs SMA120)가 하락이면 매수 신호를 억제합니다.
+    long_trend_ok_buy = (sma120_val is None or sma50_val is None
+                         or sma50_val > sma120_val)
+    # 매도는 추세 하락 + MACD 하락 모멘텀 + 과매수 아님을 모두 만족할 때만 허용합니다.
+    sell_regime_ok = (market_regime == "TRENDING_DOWN" and hist_val < 0 and rsi < 60)
+    if score >= strong_buy_threshold and trend_up and long_trend_ok_buy and strong_buy_confirmed:
+        recommendation = "STRONG BUY"
+    elif score >= buy_threshold and trend_up and long_trend_ok_buy and buy_confirmed:
+        recommendation = "BUY"
+    elif score <= strong_sell_threshold and trend_down and sell_regime_ok and strong_sell_confirmed:
+        recommendation = "STRONG SELL"
+    elif score <= sell_threshold and trend_down and sell_regime_ok and sell_confirmed:
+        recommendation = "SELL"
+    else:
+        recommendation = "HOLD"
+
+    # 신뢰도: 지표 일치도 기반의 보수적 신호 강도(확률 아님).
+    # 점수 크기(과열)가 아니라 방향 일치 비율만 반영하고 상한을 제한합니다.
+    if recommendation in ("STRONG BUY", "BUY", "STRONG SELL", "SELL"):
+        if recommendation in ("STRONG BUY", "BUY"):
+            agree, oppose = positive_signals, negative_signals
+        else:
+            agree, oppose = negative_signals, positive_signals
+        directional = agree + oppose
+        agreement = (agree - oppose) / directional if directional else 0.0
+        base = 50 + agreement * 20
+        if recommendation == "STRONG BUY":
+            confidence = min(68, base + 5)
+        elif recommendation == "STRONG SELL":
+            confidence = min(75, base + 5)
+        else:
+            confidence = min(65, base)
+        confidence = max(30, round(confidence))
+    else:
+        confidence = 50
     
     # ============================================================
     # PRICE TARGETS (ATR 기반)
@@ -367,6 +362,9 @@ def predict_buy_sell_prices(stock_data):
         "score": round(score, 2),
         "signals": signals[:7],  # 최대 7개 신호 표시
         "market_regime": market_regime,
+        "positive_signals": positive_signals,
+        "negative_signals": negative_signals,
+        "trend": "UP" if trend_up else "DOWN" if trend_down else "FLAT",
         "indicators": {
             "rsi": round(rsi, 2),
             "macd": round(macd_val, 4),

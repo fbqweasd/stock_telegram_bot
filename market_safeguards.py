@@ -36,7 +36,9 @@ KR_CLOSE = dt_time(15, 30)
 KR_CUTOFF = dt_time(14, 50)   # 장 종료 40분 전
 US_OPEN = dt_time(9, 30)
 US_CLOSE = dt_time(16, 0)
+US_EARLY_CLOSE = dt_time(13, 0)
 US_CUTOFF = dt_time(15, 25)   # 1·2단계 MWCB 마지막 발동 시각
+US_EARLY_CUTOFF = dt_time(12, 25)
 
 SUBJECT_LABELS = {
     "KOSPI": "KOSPI",
@@ -105,8 +107,9 @@ def is_korea_session(now_kst=None):
 
 def is_us_session(now_et=None):
     now = now_et or market_calendar.get_us_eastern_now()
+    end = US_EARLY_CLOSE if market_calendar.is_us_early_close_day(now) else US_CLOSE
     return (market_calendar.is_us_trading_day(now)
-            and US_OPEN <= now.time() < US_CLOSE)
+            and US_OPEN <= now.time() < end)
 
 
 # ================================================================
@@ -141,6 +144,8 @@ def _candidates(quotes, now_kst, now_et):
     """이번 주기의 임계값 도달 후보를 subject_key 기준으로 만듭니다."""
     candidates = {}
     kr_past_cutoff = now_kst.time() >= KR_CUTOFF
+    us_cutoff = (US_EARLY_CUTOFF if market_calendar.is_us_early_close_day(now_et)
+                 else US_CUTOFF)
 
     for code in ("KOSPI", "KOSDAQ"):
         quote = quotes.get(code) or {}
@@ -204,7 +209,7 @@ def _candidates(quotes, now_kst, now_et):
                 "change_pct": float(change_pct),
                 "detected_at": now_et,
                 "timezone": "ET",
-                "cutoff": level < 3 and now_et.time() >= US_CUTOFF,
+                "cutoff": level < 3 and now_et.time() >= us_cutoff,
             }
 
     return candidates
@@ -311,6 +316,20 @@ def _session_label(trading_day, is_open):
     return "장 마감" if trading_day else "휴장"
 
 
+def _us_session_label(now_et):
+    info = market_calendar.get_us_market_session(now_et)
+    session = info.get("session")
+    labels = {
+        "DAY": "데이장",
+        "PRE": "프리마켓",
+        "REGULAR": "정규장",
+        "POST": "애프터마켓",
+    }
+    if session in labels:
+        return labels[session]
+    return "장 마감" if market_calendar.is_us_trading_day(now_et) else "휴장"
+
+
 def _quote_body(quote):
     change_pct = quote.get("change_pct")
     return (f"{_format_value(quote.get('value'))} "
@@ -350,9 +369,7 @@ def format_status_report(quotes, now_kst, now_et):
     korea_label = _session_label(
         market_calendar.is_korea_trading_day(now_kst),
         is_korea_session(now_kst))
-    us_label = _session_label(
-        market_calendar.is_us_trading_day(now_et),
-        is_us_session(now_et))
+    us_label = _us_session_label(now_et)
 
     lines = [
         "🛡️ 시장 안전장치 현황",

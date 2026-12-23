@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from config import DB_PATH
 
 _wal_enabled = False
@@ -204,6 +205,33 @@ def init_db():
                 PRIMARY KEY (chat_id, ticker, alert_date, alert_type)
             )
         """)
+
+        # Prediction history: every user/alert prediction and its evaluated outcome
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS prediction_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                recommendation TEXT NOT NULL,
+                confidence INTEGER,
+                score REAL,
+                basis_price REAL NOT NULL,
+                basis_date TEXT NOT NULL,
+                horizon_days INTEGER NOT NULL,
+                due_date TEXT NOT NULL,
+                currency TEXT,
+                evaluated_at TEXT,
+                outcome_price REAL,
+                forward_return_pct REAL,
+                hit INTEGER,
+                UNIQUE(ticker, timeframe, basis_date)
+            )
+        """)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_prediction_history_due "
+            "ON prediction_history(evaluated_at, due_date)"
+        )
 
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_subscriptions_ticker ON subscriptions(ticker)")
         cursor.execute("UPDATE chat_alert_settings SET alerts_enabled = 0 WHERE alert_level = 'OFF'")
@@ -752,6 +780,109 @@ def record_recommendation_alert(chat_id, ticker, alert_date, alert_type, price):
 
 
 # ================================================================
+# 예측 기록 및 결과 평가 (prediction_history)
+# ================================================================
+
+def record_prediction(ticker, timeframe, recommendation, confidence, score,
+                      basis_price, basis_date, horizon_days, due_date, currency=None):
+    """Insert or refresh a prediction keyed by (ticker, timeframe, basis_date)."""
+    ticker = ticker.upper().strip()
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO prediction_history
+                (created_at, ticker, timeframe, recommendation, confidence, score,
+                 basis_price, basis_date, horizon_days, due_date, currency)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ticker, timeframe, basis_date) DO UPDATE SET
+                created_at = excluded.created_at,
+                recommendation = excluded.recommendation,
+                confidence = excluded.confidence,
+                score = excluded.score,
+                basis_price = excluded.basis_price,
+                horizon_days = excluded.horizon_days,
+                due_date = excluded.due_date,
+                currency = excluded.currency,
+                evaluated_at = NULL,
+                outcome_price = NULL,
+                forward_return_pct = NULL,
+                hit = NULL
+        """, (
+            now_iso, ticker, timeframe, recommendation, confidence, score,
+            basis_price, basis_date, horizon_days, due_date, currency,
+        ))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def get_unevaluated_predictions(limit=200):
+    """Return pending predictions ordered by due date, then id."""
+    with get_connection() as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT * FROM prediction_history
+            WHERE evaluated_at IS NULL
+            ORDER BY due_date, id
+            LIMIT ?
+        """, (limit,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def record_prediction_outcome(prediction_id, outcome_price, forward_return_pct,
+                              hit, evaluated_at=None):
+    """Store the evaluated outcome for a prediction row."""
+    if evaluated_at is None:
+        evaluated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE prediction_history
+            SET evaluated_at = ?, outcome_price = ?, forward_return_pct = ?, hit = ?
+            WHERE id = ?
+        """, (evaluated_at, outcome_price, forward_return_pct, hit, prediction_id))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def get_prediction_stats(days=90):
+    """Aggregate evaluated predictions within the recent window, plus pending count."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+    with get_connection() as conn:
+        conn.row_factory = sqlite3.Row
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM prediction_history WHERE evaluated_at IS NULL"
+        ).fetchone()[0]
+        rows = conn.execute("""
+            SELECT timeframe, recommendation,
+                   COUNT(*) AS count,
+                   SUM(CASE WHEN hit = 1 THEN 1 ELSE 0 END) AS hit_count,
+                   AVG(forward_return_pct) AS avg_forward_return
+            FROM prediction_history
+            WHERE evaluated_at IS NOT NULL AND evaluated_at >= ?
+            GROUP BY timeframe, recommendation
+            ORDER BY timeframe, recommendation
+        """, (cutoff,)).fetchall()
+
+    result_rows = []
+    evaluated = 0
+    for row in rows:
+        count = row["count"] or 0
+        hit_count = row["hit_count"] or 0
+        avg_return = row["avg_forward_return"]
+        evaluated += count
+        result_rows.append({
+            "timeframe": row["timeframe"],
+            "recommendation": row["recommendation"],
+            "count": count,
+            "hit_count": hit_count,
+            "hit_rate": round(hit_count / count * 100, 2) if count else 0.0,
+            "avg_forward_return": round(avg_return, 4) if avg_return is not None else None,
+        })
+    return {"rows": result_rows, "pending": pending, "evaluated": evaluated}
+
+
+# ================================================================
 # 보존 정책: 알림 전송 기록은 HISTORY_RETENTION_DAYS 일 이후 삭제한다.
 # last_signals / last_prices 는 '현재 상태' 값이므로 유지한다.
 # ================================================================
@@ -772,8 +903,13 @@ def prune_history(days=HISTORY_RETENTION_DAYS):
         ("weekly_report_sends", "week_start"),
         ("weekly_event_sends", "week_start"),
     )
+    prediction_cutoff = (datetime.now(timezone.utc) - timedelta(days=365)).date().isoformat()
     with get_connection() as conn:
         for table, column in targets:
             conn.execute(f"DELETE FROM {table} WHERE {column} < ?", (cutoff,))
         conn.execute("DELETE FROM market_event_sends WHERE sent_at < ?", (cutoff,))
+        conn.execute(
+            "DELETE FROM prediction_history WHERE evaluated_at IS NOT NULL AND evaluated_at < ?",
+            (prediction_cutoff,),
+        )
     return cutoff

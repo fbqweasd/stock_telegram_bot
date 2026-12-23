@@ -3,7 +3,7 @@ US/Korea market holiday calendar.
 Determines if markets are open based on NYSE and KRX holiday rules.
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 MONDAY = 0
 SUNDAY = 6
@@ -119,10 +119,11 @@ def get_us_market_session(now_et=None):
     미국 동부 시각 기준 현재 거래 세션(DAY/PRE/REGULAR/POST/CLOSED)과
     소속 거래일(session_date), 세션 UTC 시각 범위를 반환합니다.
 
-    - DAY (데이장/주간거래, Blue Ocean): 거래일 전날 20:00 ET ~ 거래일 04:00 ET
+    - DAY (데이장/주간거래): 거래일 전날 20:00 ET ~ 거래일 04:00 ET
+      (한국 데이장/ATS·Blue Ocean 시간대; 미국 정규 거래소 오버나이트 세션은 21:00 ET 합류)
     - PRE (프리마켓): 거래일 04:00 ~ 09:30 ET
     - REGULAR (정규장): 거래일 09:30 ~ 16:00 ET (조기폐장일 13:00 ET)
-    - POST (애프터마켓): 정규장 마감 ~ 20:00 ET
+    - POST (애프터마켓): 정규장 마감 ~ 20:00 ET (조기폐장일 17:00 ET)
     """
     if now_et is None:
         now_et = get_us_eastern_now()
@@ -162,6 +163,7 @@ def get_us_market_session(now_et=None):
         }
 
     reg_end_hour = 13 if is_us_early_close_day(today_dt) else 16
+    post_end_hour = reg_end_hour + 4
     session_date = today_dt.strftime("%Y-%m-%d")
 
     if minutes < 4 * 60:
@@ -191,13 +193,22 @@ def get_us_market_session(now_et=None):
             "window_start": _us_et_naive_to_epoch(today_dt.replace(hour=9, minute=30)),
             "window_end": _us_et_naive_to_epoch(today_dt.replace(hour=reg_end_hour)),
         }
+    if minutes >= post_end_hour * 60:
+        return {
+            "session": "CLOSED",
+            "session_date": session_date,
+            "active": False,
+            "regular_end_hour": reg_end_hour,
+            "window_start": None,
+            "window_end": None,
+        }
     return {
         "session": "POST",
         "session_date": session_date,
         "active": True,
         "regular_end_hour": reg_end_hour,
         "window_start": _us_et_naive_to_epoch(today_dt.replace(hour=reg_end_hour)),
-        "window_end": _us_et_naive_to_epoch(today_dt.replace(hour=20)),
+        "window_end": _us_et_naive_to_epoch(today_dt.replace(hour=post_end_hour)),
     }
 
 
@@ -279,6 +290,33 @@ def is_korea_trading_day(now_kst=None):
         return True
 
     return now_kst.date() not in holidays
+
+
+def add_trading_days(start_date, days, market):
+    """Return the market-local YYYY-MM-DD date `days` trading days after start_date."""
+    if isinstance(start_date, datetime):
+        current = start_date.date()
+    elif isinstance(start_date, date):
+        current = start_date
+    else:
+        current = datetime.strptime(str(start_date).strip(), "%Y-%m-%d").date()
+
+    if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+        raise ValueError("days must be a non-negative integer")
+
+    market_key = str(market).strip().upper()
+    if market_key not in ("KR", "US"):
+        raise ValueError("market must be 'KR' or 'US'")
+
+    checker = is_korea_trading_day if market_key == "KR" else is_us_trading_day
+    remaining = days
+    while remaining > 0:
+        current += timedelta(days=1)
+        if current.weekday() >= 5:
+            continue
+        if checker(datetime(current.year, current.month, current.day)):
+            remaining -= 1
+    return current.isoformat()
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from config import TELEGRAM_BOT_TOKEN
 import database
 import stock_api
+import toss_api
 import predictor
 import market_indices
 import weekly_report
@@ -28,6 +29,7 @@ COMMANDS = [
     {"command": "predict", "description": "기술적 분석 및 매수/매도 예측 (예: /predict TSLA)"},
     {"command": "predict_short", "description": "5분봉 단기 예측 (예: /ps AAPL)"},
     {"command": "predict_weekly", "description": "주봉 장기 예측 (예: /pw AAPL)"},
+    {"command": "accuracy", "description": "예측 적중률 조회 (최근 90일)"},
     {"command": "indices", "description": "시장 인덱스/공포탐욕지수/환율 조회"},
     {"command": "korea", "description": "한국 시장(KOSPI/KOSDAQ) 및 원/달러 환율"},
     {"command": "alerts", "description": "가격 변동 알림 설정/조회"},
@@ -39,11 +41,11 @@ COMMANDS = [
 
 PREDICTION_TIMEFRAMES = {
     "daily": {"candle": "일봉", "period": "일봉(수일~수개월)", "sma": "20일/50일선",
-              "bb": "볼린저밴드(20일)", "rsi": "RSI(14일)", "sr": "지지/저항선(20일)"},
+              "bb": "볼린저밴드(20일)", "rsi": "RSI(14일)", "sr": "지지/저항선(최근 60일)"},
     "short": {"candle": "5분봉", "period": "단기(수시간~1일)", "sma": "20봉/50봉선",
-              "bb": "볼린저밴드(20봉)", "rsi": "RSI(14봉)", "sr": "지지/저항선(20봉)"},
+              "bb": "볼린저밴드(20봉)", "rsi": "RSI(14봉)", "sr": "지지/저항선(최근 60봉)"},
     "weekly": {"candle": "주봉", "period": "장기(수주~3개월)", "sma": "20주/50주선",
-               "bb": "볼린저밴드(20주)", "rsi": "RSI(14주)", "sr": "지지/저항선(20주)"},
+               "bb": "볼린저밴드(20주)", "rsi": "RSI(14주)", "sr": "지지/저항선(최근 60주)"},
 }
 
 
@@ -353,6 +355,10 @@ class TelegramBot:
             "/predict_weekly": "/predict_weekly",
             "/장기예측": "/predict_weekly",
             "/pw": "/predict_weekly",
+            "/accuracy": "/accuracy",
+            "/적중률": "/accuracy",
+            "/정확도": "/accuracy",
+            "/acc": "/accuracy",
             "/settopic": "/settopic",
             "/토픽설정": "/settopic",
             "/topic": "/settopic",
@@ -399,6 +405,8 @@ class TelegramBot:
             self._handle_predict_short(chat_id, arg, reply_to_message_id, message_thread_id)
         elif normalized_cmd == "/predict_weekly":
             self._handle_predict_weekly(chat_id, arg, reply_to_message_id, message_thread_id)
+        elif normalized_cmd == "/accuracy":
+            self._handle_accuracy(chat_id, reply_to_message_id, message_thread_id)
         elif normalized_cmd == "/settopic":
             self._handle_settopic(chat_id, arg, reply_to_message_id, message_thread_id)
         elif normalized_cmd == "/indices":
@@ -425,8 +433,8 @@ class TelegramBot:
             "이 봇은 등록하신 관심 주식을 주기적으로 모니터링하여 "
             "<b>20일선/60일선/120일선 이탈, 볼린저 밴드 하단 돌파, RSI 과매수/과매도</b> 등 "
             "주요 기술적 이벤트 발생 시 자동으로 알림을 전송해 줍니다.\n\n"
-            "또한, 순수 기술적 지표들을 종합 분석하여 최적의 매수/매도 가격과 "
-            "매매 추천 정보를 언제든지 바로 예측해서 제공합니다.\n\n"
+            "또한, 순수 기술적 지표들을 종합 분석하여 참고용 매수/매도 가격과 "
+            "매매 참고 정보를 언제든지 바로 조회할 수 있습니다.\n\n"
             "<b>ℹ️ 시작하려면 /help 를 입력하여 사용 가능한 명령어 목록을 확인하세요!</b>"
         )
         self.send_message(chat_id, welcome_text, reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
@@ -448,6 +456,8 @@ class TelegramBot:
             "📌 <b>/predict_weekly [티커]</b> 또는 <b>/pw [티커]</b> - <b>주봉</b> 기준 장기 예측을 제공합니다.\n"
             "<i>장기 투자(수주~3개월)에 적합한 분석을 제공합니다.</i>\n"
             "<i>예시: /pw AAPL, /장기예측 TSLA</i>\n\n"
+            "📌 <b>/accuracy</b> 또는 <b>/적중률</b> - 최근 90일 예측 적중률을 조회합니다.\n"
+            "<i>거래비용 0.10%를 반영해 예측 후 거래일 기준으로 자동 평가된 결과입니다.</i>\n\n"
             "📌 <b>/indices</b> 또는 <b>/지수</b> 또는 <b>/시장</b> - 현재 시장 인덱스 현황을 조회합니다.\n"
             "<i>공포탐욕지수, VIX, 주요 지수(S&P500, NASDAQ, NASDAQ 100, DOW), 환율, 국채수익률을 한눈에 확인</i>\n\n"
             "📌 <b>/korea</b> 또는 <b>/한국</b> 또는 <b>/kr</b> - 한국 시장(KOSPI/KOSDAQ) 및 원/달러 환율을 조회합니다.\n\n"
@@ -681,6 +691,81 @@ class TelegramBot:
             pass
         return ""
 
+    def _record_prediction(self, ticker, timeframe, analysis, stock_data):
+        """Persist a generated prediction for later outcome evaluation."""
+        try:
+            basis_price = analysis.get("current_price")
+            if (not isinstance(basis_price, (int, float)) or isinstance(basis_price, bool)
+                    or basis_price <= 0):
+                return
+            timestamps = (stock_data or {}).get("timestamps") or []
+            if timeframe in ("daily", "short") and timestamps:
+                basis_date = toss_api.market_local_date_str(timestamps[-1], ticker)
+            else:
+                basis_date = toss_api.market_local_date_str(time.time(), ticker)
+            horizon_days = {"daily": 5, "short": 1, "weekly": 20}.get(timeframe, 5)
+            market = "KR" if toss_api.is_korean_ticker(ticker) else "US"
+            due_date = market_calendar.add_trading_days(basis_date, horizon_days, market)
+            database.record_prediction(
+                ticker, timeframe, analysis["recommendation"],
+                analysis.get("confidence"), analysis.get("score"),
+                basis_price, basis_date, horizon_days, due_date,
+                currency=analysis.get("currency"),
+            )
+        except Exception as exc:
+            print(f"Error recording prediction for {ticker} ({timeframe}): {exc}")
+
+    def _handle_accuracy(self, chat_id, reply_to_message_id=None, message_thread_id=None):
+        """Show recent prediction hit rates and average forward returns."""
+        try:
+            stats = database.get_prediction_stats(days=90)
+        except Exception as exc:
+            print(f"Error loading prediction stats: {exc}")
+            self.send_message(
+                chat_id,
+                "⚠️ 예측 적중률을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.",
+                reply_to_message_id=reply_to_message_id,
+                message_thread_id=message_thread_id,
+            )
+            return
+
+        labels = {"daily": "일봉", "short": "5분봉", "weekly": "주봉", "alert": "강한신호"}
+        order = ["daily", "short", "weekly", "alert"]
+        rows = stats.get("rows", [])
+        lines = [
+            "<b>📊 예측 적중률 (최근 90일 · 거래비용 0.10% 반영)</b>",
+            f"평가 완료: <b>{stats.get('evaluated', 0)}건</b> · 평가 대기: <b>{stats.get('pending', 0)}건</b>",
+        ]
+        if not rows:
+            lines.append("")
+            lines.append("아직 평가된 예측이 없습니다. 예측 후 거래일 기준으로 자동 평가됩니다.")
+        else:
+            grouped = {}
+            for row in rows:
+                grouped.setdefault(row["timeframe"], []).append(row)
+            extra = [tf for tf in grouped if tf not in order]
+            for timeframe in order + extra:
+                if timeframe not in grouped:
+                    continue
+                label = labels.get(timeframe, timeframe)
+                lines.append("")
+                lines.append(f"<b>{html.escape(label)}</b> ({html.escape(str(timeframe))})")
+                for row in grouped[timeframe]:
+                    rec = html.escape(str(row["recommendation"]))
+                    hit_rate = row.get("hit_rate") or 0.0
+                    avg_ret = row.get("avg_forward_return")
+                    ret_text = f"{avg_ret:+.2f}%" if isinstance(avg_ret, (int, float)) else "-"
+                    lines.append(
+                        f"• <b>{rec}</b>: {row['count']}건 · 적중률 {hit_rate:.1f}% "
+                        f"({row['hit_count']}/{row['count']}) · 평균 수익률 {ret_text}"
+                    )
+        self.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_to_message_id=reply_to_message_id,
+            message_thread_id=message_thread_id,
+        )
+
     def _handle_predict(self, chat_id, arg, reply_to_message_id=None, message_thread_id=None):
         if not arg:
             self.send_message(chat_id, "⚠️ 사용법: <code>/predict [티커]</code> 형태로 입력해 주세요.\n예시: <code>/predict TSLA</code>",
@@ -698,15 +783,22 @@ class TelegramBot:
                                 reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
                 return
 
-            analysis = predictor.predict_buy_sell_prices(stock_data)
+            live_price = stock_data.get("current_price")
+            analysis_data = dict(stock_data)
+            if stock_data.get("closes"):
+                analysis_data["current_price"] = stock_data["closes"][-1]
+            analysis = predictor.predict_buy_sell_prices(analysis_data)
             if "error" in analysis:
                 self.send_message(chat_id, f"⚠️ 분석 실패: {html.escape(analysis['error'])}",
                                 reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
                 return
 
+            self._record_prediction(ticker, "daily", analysis, stock_data)
+
             # 리포트 포맷팅 (공통 메서드 활용)
             report_text = self._format_prediction_report(
-                analysis, timeframe="daily", stock_name=stock_data.get("name"))
+                analysis, timeframe="daily", stock_name=stock_data.get("name"),
+                live_price=live_price)
             self.send_message(chat_id, report_text, reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
 
     def _handle_predict_short(self, chat_id, arg, reply_to_message_id=None, message_thread_id=None):
@@ -740,9 +832,12 @@ class TelegramBot:
                                 reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
                 return
 
-            # 리포트 포맷팅 (공통 메서드 활용)
+            self._record_prediction(ticker, "short", analysis, stock_data)
+
+            live_info = stock_api.fetch_current_price_only(ticker)
             report_text = self._format_prediction_report(
-                analysis, timeframe="short", stock_name=stock_data.get("name"))
+                analysis, timeframe="short", stock_name=stock_data.get("name"),
+                live_price=(live_info or {}).get("price"))
             self.send_message(chat_id, report_text, reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
 
     def _handle_predict_weekly(self, chat_id, arg, reply_to_message_id=None, message_thread_id=None):
@@ -772,12 +867,15 @@ class TelegramBot:
                                 reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
                 return
 
-            # 리포트 포맷팅 (공통 메서드 활용)
+            self._record_prediction(ticker, "weekly", analysis, stock_data)
+
+            live_info = stock_api.fetch_current_price_only(ticker)
             report_text = self._format_prediction_report(
-                analysis, timeframe="weekly", stock_name=stock_data.get("name"))
+                analysis, timeframe="weekly", stock_name=stock_data.get("name"),
+                live_price=(live_info or {}).get("price"))
             self.send_message(chat_id, report_text, reply_to_message_id=reply_to_message_id, message_thread_id=message_thread_id)
 
-    def _format_prediction_report(self, analysis, timeframe="daily", stock_name=None):
+    def _format_prediction_report(self, analysis, timeframe="daily", stock_name=None, live_price=None):
         """
         분석 결과를 HTML 포맷의 리포트 문자열로 변환합니다.
         timeframe: 'daily' | 'short' | 'weekly' — 지표 라벨과 헤더 문구를 결정합니다.
@@ -838,24 +936,45 @@ class TelegramBot:
         buy_discount = ((current_price - buy_target) / current_price * 100) if current_price > 0 else 0
         sell_premium = ((sell_target - current_price) / current_price * 100) if current_price > 0 else 0
         
+        basis_label = {
+            "daily": "기준 일봉 종가",
+            "short": "기준 5분봉 종가",
+            "weekly": "기준 주봉 종가",
+        }.get(timeframe, "기준 가격")
+        price_lines = (
+            f"📌 <b>{basis_label}:</b> <b>{current_price:.2f} {currency}</b> "
+            f"<i>(지표 계산 기준)</i>\n"
+        )
+        if (isinstance(live_price, (int, float)) and live_price > 0
+                and abs(live_price - current_price) > 0.005):
+            price_lines = (
+                f"💵 현재가(참고): {live_price:.2f} {currency}\n" + price_lines
+            )
+        match_line = ""
+        if "positive_signals" in analysis and "negative_signals" in analysis:
+            match_line = (
+                f"📊 지표 일치: 매수 {analysis['positive_signals']}개 / "
+                f"매도 {analysis['negative_signals']}개\n"
+            )
         report_text = (
             f"<b>📊 [{subject}] {candle_desc} 기술적 분석 리포트</b>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
             f"🕯 <b>분석 기준:</b> {candle_desc} ({period_desc})\n"
-            f"💵 현재가: <b>{current_price:.2f} {currency}</b>\n"
+            f"{price_lines}"
             f"📢 추천 등급: <b>{emoji} {html.escape(rec)}</b>\n"
             f"🎯 점수 기반 신뢰도 (확률 아님): <b>{analysis['confidence']}%</b>\n"
-            f"📊 종합 점수: <b>{html.escape(score_interpretation)}</b>\n\n"
-            f"🎯 <b>최적의 매수 목표가 ({candle_desc}):</b>\n"
-            f"👉 <code>{buy_target:.2f} {currency}</code> 이하 추천\n"
-            f"<i>(현재가 대비 {buy_discount:.1f}% 하락 시 매수 기회)</i>\n"
+            f"📊 종합 점수: <b>{html.escape(score_interpretation)}</b>\n"
+            f"{match_line}\n"
+            f"🎯 <b>참고 매수 목표가 ({candle_desc}):</b>\n"
+            f"👉 <code>{buy_target:.2f} {currency}</code> 이하 참고\n"
+            f"<i>(기준가 대비 {buy_discount:.1f}% 하락 시 매수 기회)</i>\n"
             f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n\n"
-            f"🎯 <b>최적의 매도 목표가 ({candle_desc}):</b>\n"
-            f"👉 <code>{sell_target:.2f} {currency}</code> 이상 추천\n"
-            f"<i>(현재가 대비 {sell_premium:.1f}% 상승 시 매도 기회)</i>\n"
+            f"🎯 <b>참고 매도 목표가 ({candle_desc}):</b>\n"
+            f"👉 <code>{sell_target:.2f} {currency}</code> 이상 참고\n"
+            f"<i>(기준가 대비 {sell_premium:.1f}% 상승 시 매도 기회)</i>\n"
             f"<i>산출 기준: ATR·볼린저·지지/저항 혼합 (변동성에 따라 비중 조정)</i>\n"
             f"━━━━━━━━━━━━━━━━━━━\n"
-            f"<b>🔍 판단 근거 (8개 지표 중 상위 5개, {candle_desc} 기준)</b>\n"
+            f"<b>🔍 판단 근거 (8개 지표 중 주요 신호 5개, {candle_desc} 기준)</b>\n"
         )
         
         # 신호 설명 추가 (최대 5개)
@@ -950,6 +1069,10 @@ class TelegramBot:
                 f"🛑 <b>손절가:</b> <code>{stop_loss:.2f} {currency}</code> (ATR 1.5배 기준)\n"
             )
 
+        report_text += (
+            "\n<i>기술적 지표 기반 참고 분석이며 투자 조언이나 수익 보장이 아닙니다. "
+            "신뢰도는 과거 적중 확률이 아닌 점수 기반 참고값입니다.</i>"
+        )
         return report_text
 
     # ================================================================
