@@ -640,7 +640,7 @@ def should_send_alert(chat_id, is_market_wide=False, is_important=False):
     """
     Determines whether a chat should receive an alert of the given kind
     based on its configured alert level.
-    - is_market_wide: 장마감 요약, 주간 리포트, 극단 조건, 지수 최고치 등
+    - is_market_wide: 장마감 요약, 주간 리포트, 한국장 급등락, 지수 최고치 등
                       특정 종목과 무관한 시장 전체 메시지인지 여부
     - is_important:   STRONG BUY/SELL 권장, 급등락 변동, 역대/52주 최고가
                       돌파 같은 개별 종목의 중요 알림인지 여부

@@ -334,12 +334,12 @@ def fetch_market_indices():
     return result
 
 
-def _fetch_daum_usd_krw():
+def _fetch_daum_usd_krw(retries=_REQUEST_RETRIES, timeout=_REQUEST_TIMEOUT):
     """
     Daum 금융 (finance.daum.net/exchanges) 내부 JSON API에서 USD/KRW 환율을 조회합니다.
     - 웹페이지가 사용하는 것과 동일한 경량 JSON API (HTML 스크래핑 불필요, JSON 1회 호출)
     - basePrice(매매기준율), changePrice(등락폭), changeRate(등락률)를 한 번에 제공
-    반환: { value, change, change_pct, previous_close } 또는 None
+    반환: { value, change, change_pct, previous_close, quote_date } 또는 None
     """
     url = "https://finance.daum.net/api/exchanges/summaries?page=1&perPage=20&locale=ko"
     headers = {
@@ -349,7 +349,7 @@ def _fetch_daum_usd_krw():
     }
 
     try:
-        response = _make_request(url, headers=headers)
+        response = _make_request(url, headers=headers, retries=retries, timeout=timeout)
         if not response:
             return None
 
@@ -377,6 +377,7 @@ def _fetch_daum_usd_krw():
                 "change": round(change, 2),
                 "change_pct": round(change_pct, 2),
                 "previous_close": round(value - change, 2),
+                "quote_date": item.get("date"),
             }
     except Exception as e:
         print(f"Error fetching USD/KRW from Daum: {e}")

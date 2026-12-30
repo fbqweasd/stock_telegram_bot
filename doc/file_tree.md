@@ -12,6 +12,7 @@
 | `stock_api.py` | 종목 시세와 일봉·분봉·주봉 조회 |
 | `toss_api.py` | 토스 Open API 인증 및 데이터 조회 |
 | `market_indices.py` | 시장 지수, 환율, 마감 리포트 |
+| `market_moves.py` | 한국장 장중 급등락 알림 |
 | `market_calendar.py` | 한국·미국 거래일과 시장 시각 |
 | `indicators.py` | 기술적 지표 계산 |
 | `predictor.py` | 지표 기반 가격 분석 |

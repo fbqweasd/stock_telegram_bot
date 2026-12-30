@@ -132,7 +132,7 @@ _process_ticker_alerts()
 ### 5.2 시장 전역 알림 (인덱스)
 | 알림 | 조건 |
 |------|------|
-| 극단적 시장 조건 | VIX ≥25/30, 공포탐욕 ≤15/25·≥75/85, 지수 ±2%, 환율 ±2%, 국채 0.1%p, 달러 ±1% (한국 장중 9~16시, 1일 1회) |
+| 한국장 급등락 | 코스피·코스닥·원/달러 전일 대비 ±2%, 1분 지속 (한국 정규장, `MARKET_GUARD_INTERVAL` 주기, 대상·방향별 1일 1회) |
 | 지수 신고가 | S&P500·NASDAQ·DOW·KOSPI·KOSDAQ 역대/52주 최고치 돌파 (1일 1회) |
 | 미국장 마감 요약 | 미국 동부 16:00~17:59 (거래일만) |
 | 한국장 마감 요약 | 한국 15:30부터 독립 스케줄러로 국내 종가 확인 즉시 전송 (거래일만, 미확인 시 조회 완료 10초 후 재시도, 네이버 우선/Yahoo 보조) |
@@ -149,7 +149,7 @@ _process_ticker_alerts()
 | `TELEGRAM_BOT_TOKEN` | (필수) | 봇 토큰, 없으면 시작 거부 |
 | `CHECK_INTERVAL` | 3600 | 구독 종목 스캔 주기(초), 최소 60 |
 | `PRICE_CHECK_INTERVAL` | 60 | 가격 변동 알림 주기(초), 최소 10 |
-| `MARKET_GUARD_INTERVAL` | 30 | 시장 안전장치 감시 주기(초), 최소 10 |
+| `MARKET_GUARD_INTERVAL` | 30 | 시장 안전장치·한국장 급등락 감시 주기(초), 최소 10 |
 | `DB_PATH` | data/stock_bot.db | SQLite 경로 (부모 디렉터리 자동 생성) |
 | `ALLOW_INSECURE_TLS` | (비활성) | `1`이면 아웃바운드 HTTPS 인증서 검증 생략 (기본 검증 활성) |
 | `TOSS_CLIENT_ID` / `TOSS_CLIENT_SECRET` | (선택) | 토스증권 Open API 키 |

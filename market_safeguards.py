@@ -56,7 +56,7 @@ SUBJECT_LABELS = {
 def fetch_korea_guard_quotes():
     """네이버 polling API에서 KOSPI/KOSDAQ/KOSPI200/선물 시세를 한 번에 조회합니다.
 
-    반환: {"KOSPI": {"value", "change_pct", "status"}, ...} 또는 {} (실패)
+    반환: {"KOSPI": {"value", "change", "change_pct", "status"}, ...} 또는 {} (실패)
     """
     raw = market_indices._make_request(
         NAVER_URL, headers=NAVER_HEADERS, retries=1, timeout=5)
@@ -79,8 +79,13 @@ def fetch_korea_guard_quotes():
             change_pct = float(item["cr"])
         except (KeyError, TypeError, ValueError):
             continue
+        try:
+            change = float(item["cv"]) / 100.0
+        except (KeyError, TypeError, ValueError):
+            change = None
         quotes[code] = {
             "value": value,
+            "change": change,
             "change_pct": change_pct,
             "status": item.get("ms", "") or "",
         }
@@ -222,8 +227,9 @@ class MarketGuardMonitor:
     채팅방별 DB 기록이 중복 전송을 막고, 전송 실패 시 다음 poll 에서 재시도합니다.
     """
 
-    def __init__(self, confirm_seconds=CONFIRM_SECONDS):
+    def __init__(self, confirm_seconds=CONFIRM_SECONDS, find_candidates=_candidates):
         self.confirm_seconds = float(confirm_seconds)
+        self._find_candidates = find_candidates
         self._pending = {}
         self._day = None
 
@@ -234,7 +240,7 @@ class MarketGuardMonitor:
             self._pending.clear()
             self._day = day
 
-        candidates = _candidates(quotes, now_kst, now_et)
+        candidates = self._find_candidates(quotes, now_kst, now_et)
         events = []
         for subject_key, candidate in candidates.items():
             signature = (candidate["level"], candidate["direction"])

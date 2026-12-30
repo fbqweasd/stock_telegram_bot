@@ -292,6 +292,7 @@ class SchedulerTests(unittest.TestCase):
             patch("market_safeguards.fetch_korea_guard_quotes",
                   return_value=cb_quotes()),
             patch("market_safeguards.fetch_us_guard_quote", return_value={}),
+            patch("market_moves.fetch_fx_quote", return_value=None),
         ]
         self.mocks = [p.start() for p in self.patches]
         for p in self.patches:

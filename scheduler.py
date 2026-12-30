@@ -16,6 +16,7 @@ import market_calendar
 import weekly_report
 import market_events
 import market_safeguards
+import market_moves
 
 KOREA_CLOSE_RETRY_SECONDS = 300
 MAX_KOREA_CLOSE_ATTEMPTS = 8
@@ -48,6 +49,8 @@ class AlertScheduler:
         self.weekly_events_thread = None
         self.market_guard_thread = None
         self.safeguard_monitor = market_safeguards.MarketGuardMonitor()
+        self.move_monitor = market_safeguards.MarketGuardMonitor(
+            find_candidates=market_moves.find_moves)
         self._stop_event = threading.Event()
         self.last_korea_market_close_alert_date = None
         self._korea_close_attempt_date = None
@@ -100,7 +103,6 @@ class AlertScheduler:
                 self._maybe_prune_history()
                 self._evaluate_due_predictions()
                 self._check_us_market_close_alert()
-                self._check_extreme_market_conditions()
                 self._check_index_high_breakouts()
                 
                 print("⏳ Periodic stock check sequence initiated...")
@@ -170,7 +172,7 @@ class AlertScheduler:
             self._stop_event.wait(10)
 
     def _run_market_guard_loop(self):
-        """시장 안전장치(사이드카·서킷브레이커)를 MARKET_GUARD_INTERVAL 주기로 감시합니다."""
+        """시장 안전장치와 한국장 급등락을 MARKET_GUARD_INTERVAL 주기로 감시합니다."""
         while not self._stop_event.is_set():
             started = time.monotonic()
             try:
@@ -202,15 +204,24 @@ class AlertScheduler:
             quotes.update(market_safeguards.fetch_korea_guard_quotes())
         if us_open:
             quotes.update(market_safeguards.fetch_us_guard_quote())
-        if not quotes:
-            return
+        if quotes:
+            self._send_market_events(
+                self.safeguard_monitor.poll(quotes, now_kst, now_et),
+                market_safeguards.format_event_alert, recipients)
 
-        events = self.safeguard_monitor.poll(quotes, now_kst, now_et)
-        if not events:
-            return
+        # 환율 조회가 늦어져도 안전장치 알림이 먼저 나가도록 마지막에 확인합니다.
+        if kr_open:
+            fx = market_moves.fetch_fx_quote()
+            if fx:
+                quotes["USDKRW"] = fx
+            self._send_market_events(
+                self.move_monitor.poll(quotes, now_kst, now_et),
+                market_moves.format_move_alert, recipients)
 
+    def _send_market_events(self, events, formatter, recipients):
+        """확정 이벤트를 채팅방별로 한 번씩만 전송합니다."""
         for event in events:
-            text = market_safeguards.format_event_alert(event)
+            text = formatter(event)
             for chat_id in recipients:
                 if database.has_sent_market_event(chat_id, event["key"]):
                     continue
@@ -218,7 +229,7 @@ class AlertScheduler:
                     if self._send_alert_with_topic(chat_id, text) is not None:
                         database.record_market_event_send(chat_id, event["key"])
                 except Exception as exc:
-                    print(f"Error sending market safeguard alert to {chat_id}: {exc}")
+                    print(f"Error sending market event alert to {chat_id}: {exc}")
 
     def _weekly_events_wait_seconds(self):
         now = market_calendar.get_korea_now()
@@ -556,59 +567,6 @@ class AlertScheduler:
 
         except Exception as e:
             print(f"Error sending Korea market close summary: {e}")
-
-    def _check_extreme_market_conditions(self):
-        """
-        극단적 시장 조건을 체크하고 알림을 전송합니다.
-        - VIX 25 이상 경계 / 30 이상 공포, ±10% 급등락
-        - 공포탐욕지수 15/25/75/85 경계
-        - 미국·한국 주요 지수 ±2% 급등락
-        - 환율 ±2%, 미국 10년물 ±0.1%p, 달러 인덱스 ±1%
-        채팅별로 한국 거래일 1회만 전송합니다.
-        """
-        now_kst = market_calendar.get_korea_now()
-        today_str = now_kst.strftime("%Y-%m-%d")
-        hour = now_kst.hour
-
-        # 장 시간 중에만 체크 (한국 시간 9:00~16:00)
-        if hour < 9 or hour >= 16:
-            return
-
-        if not market_calendar.is_korea_trading_day(now_kst):
-            return
-
-        recipients = [chat_id for chat_id in self._allowed_chats(
-            {chat_id for chat_id, _ in database.get_all_subscriptions()}, is_market_wide=True)
-            if not database.has_sent_market_summary(chat_id, "EXTREME", today_str)]
-        if not recipients:
-            return
-
-        try:
-            data = market_indices.fetch_all_indices()
-            data["indices"].update(market_indices.fetch_korea_market_indices())
-
-            extreme_alerts = market_indices.check_extreme_conditions(data)
-            if not extreme_alerts:
-                return
-
-            alert_text = "<b>🚨 극단적 시장 조건 감지</b>\n"
-            alert_text += f"⏱ 시간: <code>{now_kst.strftime('%Y-%m-%d %H:%M')}</code>\n"
-            alert_text += "━━━━━━━━━━━━━━━━━━━\n\n"
-            for _alert_type, message in extreme_alerts:
-                alert_text += f"{message}\n"
-
-            sent_chats = 0
-            for chat_id in recipients:
-                sent = self._send_alert_with_topic(chat_id, alert_text)
-                if sent is None:
-                    continue
-                database.record_market_summary_send(chat_id, "EXTREME", today_str)
-                sent_chats += 1
-
-            print(f"⚠️ Extreme market alert: {len(extreme_alerts)} conditions to {sent_chats} chats.")
-
-        except Exception as e:
-            print(f"Error checking extreme market conditions: {e}")
 
     def _check_index_high_breakouts(self):
         """
